@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# ローカル設定と測定出力
+config.json
+config.json.corrupt-*
+cvgv_report_*/
+
+# PyInstaller
+build/
+dist/
+*.spec
