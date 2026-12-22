@@ -1,0 +1,1224 @@
+"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.1.0)
+
+Keysight E4980B を LAN (socket 5025) 経由で制御し、C-V / G-V を自動測定する。
+- 周波数: 1MHz, 100kHz, 10kHz, 1kHz。各周波数で順方向・逆方向の計8スイープ。
+- 掃引点数: 201点。測定は CPD (Cp, D) を取得し、G = 2πf·C·D (並列モデル) を計算。
+- 結果: CSV (D列を含む) / C-V PNG / G-V PNG / PDFレポート / ログファイルを出力。
+- 設定は config.json に保存され、次回起動時に復元される。
+- 測定後もウィンドウは開いたままなので、そのまま次の測定を開始できる。
+- モックモードでは実機に接続せず擬似データを生成する。
+
+測定の SCPI シーケンスは元の CV_automation_GUI.py から変更していない
+(legacy/CV_automation_GUI_original.py 参照)。変更点は CHANGELOG.md を参照。
+"""
+
+import csv
+import json
+import math
+import os
+import queue
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+
+try:
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+except Exception:  # ヘッドレス環境 (CI等) でも import できるようにする
+    tk = None
+    filedialog = messagebox = ttk = None
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib.backends.backend_pdf import PdfPages
+
+__version__ = "0.1.0"
+CONFIG_SCHEMA_VERSION = 1
+
+N_POINTS = 201
+FREQ_LIST = [1e6, 1e5, 1e4, 1e3]  # 1MHz, 100k, 10k, 1k
+EPS0 = 8.8541878128e-12  # F/m
+# |D| がこれを超える点は Cp が信用できない (リーク支配) として警告する
+D_WARN_THRESHOLD = 1.0
+
+DEFAULT_CONFIG = {
+    "schema_version": CONFIG_SCHEMA_VERSION,
+    "ip": "192.168.1.101",
+    "port": 5025,
+    "device_name": "unknown_device",
+    "vstart": -3.0,
+    "vend": 3.0,
+    "area": None,  # 空欄 = 面積なし (膜厚推定を省略)
+    "area_unit": "cm2",
+    "vac": 0.05,
+    "eps_r": 3.9,
+    "mock_mode": False,
+    "output_base_dir": "",  # 空 = カレントフォルダ
+}
+
+
+class MeasurementError(Exception):
+    """測定中のエラー。出力フォルダとログの場所を保持する。"""
+
+    def __init__(self, message, out_dir=None, log_path=None):
+        super().__init__(message)
+        self.out_dir = out_dir
+        self.log_path = log_path
+
+
+# ----------------------------------------------------------------------
+# config
+# ----------------------------------------------------------------------
+def _app_base_dir():
+    """スクリプト (exe化時は exe) のあるフォルダ。"""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def _user_config_dir():
+    if os.name == "nt":
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+        return os.path.join(base, "E4980B_CV_Automation")
+    xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(
+        os.path.expanduser("~"), ".config"
+    )
+    return os.path.join(xdg, "e4980b-cv-automation")
+
+
+def default_config_path():
+    """config.json の場所。スクリプト/exe の隣が書き込み可能ならそこ、
+    そうでなければユーザーごとのアプリデータフォルダ。"""
+    base = _app_base_dir()
+    if os.path.isdir(base) and os.access(base, os.W_OK):
+        return os.path.join(base, "config.json")
+    return os.path.join(_user_config_dir(), "config.json")
+
+
+def load_config(path=None):
+    """config を読み込む。(config, 注意書き or None) を返す。
+
+    ファイルが無い場合はデフォルト。壊れている場合はバックアップを残して
+    デフォルトを使う。未知のキーは保持し、欠けたキーはデフォルトで補う。
+    """
+    path = path or default_config_path()
+    config = dict(DEFAULT_CONFIG)
+    if not os.path.exists(path):
+        return config, None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            loaded = json.load(fh)
+        if not isinstance(loaded, dict):
+            raise ValueError("config の中身がオブジェクトではありません")
+    except Exception as exc:
+        backup = "{}.corrupt-{}".format(
+            path, datetime.now().strftime("%Y%m%d_%H%M%S")
+        )
+        try:
+            os.replace(path, backup)
+            note = "config が壊れていたため {} に退避し、初期値で起動しました ({})".format(
+                backup, exc
+            )
+        except OSError:
+            note = "config が読めなかったため初期値で起動しました ({})".format(exc)
+        return config, note
+    config.update(loaded)
+    config["schema_version"] = CONFIG_SCHEMA_VERSION
+    return config, None
+
+
+def save_config(config, path=None):
+    """config を原子的に保存する (一時ファイルに書いて置換)。"""
+    path = path or default_config_path()
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    data = dict(config)
+    data["schema_version"] = CONFIG_SCHEMA_VERSION
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+    os.replace(tmp_path, path)
+    return path
+
+
+def config_from_settings(settings):
+    return {
+        "schema_version": CONFIG_SCHEMA_VERSION,
+        "ip": settings["ip"],
+        "port": settings["port"],
+        "device_name": settings["device_name"],
+        "vstart": settings["Vstart"],
+        "vend": settings["Vend"],
+        "area": settings["area_val"],
+        "area_unit": settings["area_unit"],
+        "vac": settings["vac"],
+        "eps_r": settings["eps_r"],
+        "mock_mode": settings["mock_mode"],
+        "output_base_dir": settings.get("output_base_dir", ""),
+    }
+
+
+# ----------------------------------------------------------------------
+# 入力の検証・整形
+# ----------------------------------------------------------------------
+_WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL"} | {
+    "{}{}".format(prefix, i) for prefix in ("COM", "LPT") for i in range(1, 10)
+}
+
+
+def sanitize_device_name(name):
+    """デバイス名をフォルダ名・ファイル名に安全に使える形にする。"""
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(name or ""))
+    cleaned = re.sub(r"\s+", "_", cleaned)
+    cleaned = re.sub(r"_+", "_", cleaned).strip("._ ")
+    if not cleaned:
+        return "unknown_device"
+    if cleaned.upper() in _WINDOWS_RESERVED:
+        cleaned += "_"
+    return cleaned[:64]
+
+
+def parse_settings(raw, mock_mode=False, output_base_dir=""):
+    """GUI の文字列入力を検証して settings dict にする。
+
+    raw: ip/port/device_name/vstart/vend/area/area_unit/vac/eps_r の文字列 dict。
+    不正な入力は日本語メッセージ付き ValueError。
+    """
+    def _float(key, label):
+        text = str(raw.get(key, "")).strip()
+        try:
+            return float(text)
+        except ValueError:
+            raise ValueError("{} を数値で入力してください: {!r}".format(label, text))
+
+    ip = str(raw.get("ip", "")).strip()
+    if not ip and not mock_mode:
+        raise ValueError("IP アドレスを入力してください。")
+    try:
+        port = int(str(raw.get("port", "")).strip())
+    except ValueError:
+        raise ValueError("Port を整数で入力してください。")
+    if not 1 <= port <= 65535:
+        raise ValueError("Port は 1〜65535 の範囲で入力してください。")
+
+    vstart = _float("vstart", "Vstart")
+    vend = _float("vend", "Vend")
+    if vstart == vend:
+        raise ValueError("Vstart と Vend が同じ値です。掃引範囲を設定してください。")
+
+    area_text = str(raw.get("area", "")).strip()
+    area_val = None
+    if area_text:
+        try:
+            area_val = float(area_text)
+        except ValueError:
+            raise ValueError("Gate area を数値で入力してください (空欄可)。")
+        if area_val <= 0:
+            raise ValueError("Gate area は正の値で入力してください。")
+
+    vac = _float("vac", "AC amplitude")
+    if vac <= 0:
+        raise ValueError("AC amplitude は正の値で入力してください。")
+    eps_r = _float("eps_r", "Oxide εr")
+    if eps_r <= 0:
+        raise ValueError("Oxide εr は正の値で入力してください。")
+
+    return {
+        "ip": ip,
+        "port": port,
+        "device_name": str(raw.get("device_name", "")).strip() or "unknown_device",
+        "Vstart": vstart,
+        "Vend": vend,
+        "area_val": area_val,
+        "area_unit": str(raw.get("area_unit", "")).strip().lower() or "cm2",
+        "vac": vac,
+        "eps_r": eps_r,
+        "mock_mode": bool(mock_mode),
+        "output_base_dir": str(output_base_dir or "").strip(),
+    }
+
+
+def area_to_m2(val, unit):
+    """面積を SI (m^2) に変換する (元の実装どおり)。"""
+    if val is None:
+        return None
+    unit = unit.lower()
+    if unit == "mm2":
+        return val * 1e-6
+    if unit == "cm2":
+        return val * 1e-4
+    if unit == "m2":
+        return val
+    if unit.endswith("mm2"):
+        return val * 1e-6
+    if unit.endswith("cm2"):
+        return val * 1e-4
+    return val  # assume m^2
+
+
+# ----------------------------------------------------------------------
+# ログ
+# ----------------------------------------------------------------------
+class RunLogger:
+    """ログファイルとコールバック (GUI表示用) の両方に書く。"""
+
+    def __init__(self, log_path, callback=None):
+        self.log_path = log_path
+        self.callback = callback
+        self._fh = open(log_path, "a", encoding="utf-8")
+
+    def log(self, message, level="INFO"):
+        line = "{} [{}] {}".format(
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S"), level, message
+        )
+        try:
+            self._fh.write(line + "\n")
+            self._fh.flush()
+        except (OSError, ValueError):
+            pass
+        if self.callback is not None:
+            try:
+                self.callback(line)
+            except Exception:
+                pass
+
+    def info(self, message):
+        self.log(message, "INFO")
+
+    def warning(self, message):
+        self.log(message, "WARNING")
+
+    def error(self, message):
+        self.log(message, "ERROR")
+
+    def close(self):
+        try:
+            self._fh.close()
+        except Exception:
+            pass
+
+
+# ----------------------------------------------------------------------
+# 頑健な統計ヘルパー (外れ値に引っ張られない軸・膜厚推定)
+# ----------------------------------------------------------------------
+def _finite(values):
+    return sorted(v for v in values if v is not None and math.isfinite(v))
+
+
+def percentile(values, q):
+    """線形補間のパーセンタイル。q は 0〜100。空なら nan。"""
+    vals = _finite(values)
+    if not vals:
+        return float("nan")
+    if len(vals) == 1:
+        return vals[0]
+    rank = (q / 100.0) * (len(vals) - 1)
+    low = int(math.floor(rank))
+    high = int(math.ceil(rank))
+    if low == high:
+        return vals[low]
+    frac = rank - low
+    return vals[low] * (1.0 - frac) + vals[high] * frac
+
+
+def robust_ylim(values, low_q=0.5, high_q=99.5):
+    """外れ値に引っ張られない y 軸範囲。(lo, hi, 切り捨て有無) を返す。"""
+    vals = _finite(values)
+    if not vals:
+        return -1.0, 1.0, False
+    lo = percentile(vals, low_q)
+    hi = percentile(vals, high_q)
+    if lo == hi:
+        pad = abs(lo) * 0.1 if lo else 1.0
+        lo -= pad
+        hi += pad
+    span = hi - lo
+    lo -= span * 0.05
+    hi += span * 0.05
+    clipped = vals[0] < lo or vals[-1] > hi
+    return lo, hi, clipped
+
+
+def robust_c_plateau(points):
+    """蓄積容量の頑健な推定値。
+
+    points は (V, C, D, G) の列。|D| > 1 の点 (リーク支配で Cp が信用
+    できない) と C <= 0・非有限の点を除き、残りの 95 パーセンタイルを
+    プラトー推定値とする。単一点のノイズスパイクで膜厚が狂わない。
+    (推定値, 使用点数, 除外点数) を返す。使用可能点が無ければ推定値は nan。
+    """
+    usable = []
+    excluded = 0
+    for point in points:
+        _v, c, d, _g = point
+        if (
+            c is not None
+            and math.isfinite(c)
+            and c > 0
+            and d is not None
+            and math.isfinite(d)
+            and abs(d) <= D_WARN_THRESHOLD
+        ):
+            usable.append(c)
+        else:
+            excluded += 1
+    if not usable:
+        return float("nan"), 0, excluded
+    return percentile(usable, 95), len(usable), excluded
+
+
+def estimate_oxide_thickness(results, area_m2, eps_r):
+    """周波数ごとの膜厚推定。{freq: (t_nm, c_est, n_used, n_excluded)}。"""
+    estimates = {}
+    for f in FREQ_LIST:
+        points = results[f]["forward"] + results[f]["reverse"]
+        c_est, n_used, n_excluded = robust_c_plateau(points)
+        if area_m2 is None or not math.isfinite(c_est) or c_est <= 0:
+            t_nm = float("nan")
+        else:
+            t_nm = EPS0 * eps_r * area_m2 / c_est * 1e9
+        estimates[f] = (t_nm, c_est, n_used, n_excluded)
+    return estimates
+
+
+def collect_d_warnings(results):
+    """|D| > 閾値 の点の集計。警告文の材料になる dict のリスト。"""
+    warnings = []
+    for f in FREQ_LIST:
+        for direction in ("forward", "reverse"):
+            points = results[f][direction]
+            bad = [
+                abs(p[2])
+                for p in points
+                if p[2] is not None and math.isfinite(p[2]) and abs(p[2]) > D_WARN_THRESHOLD
+            ]
+            if bad:
+                warnings.append(
+                    {
+                        "freq": f,
+                        "direction": direction,
+                        "count": len(bad),
+                        "total": len(points),
+                        "max_abs_d": max(bad),
+                    }
+                )
+    return warnings
+
+
+def format_d_warning(w):
+    return (
+        "{:.0f}Hz {}: |D|>{:g} at {}/{} points (max |D|={:.3g}); "
+        "Cp at those points is unreliable (leakage-dominated)".format(
+            w["freq"], w["direction"], D_WARN_THRESHOLD,
+            w["count"], w["total"], w["max_abs_d"],
+        )
+    )
+
+
+# ----------------------------------------------------------------------
+# 測定 (SCPI シーケンスは元コードから変更なし)
+# ----------------------------------------------------------------------
+def scpi_send(sock, cmd, delay=0.02):
+    if not cmd.endswith("\n"):
+        cmd = cmd + "\n"
+    sock.sendall(cmd.encode())
+    time.sleep(delay)
+
+
+def scpi_recv_line(sock, timeout=1.0):
+    sock.settimeout(timeout)
+    data = b""
+    try:
+        while True:
+            part = sock.recv(4096)
+            if not part:
+                break
+            data += part
+            if b"\n" in part:
+                break
+    except socket.timeout:
+        pass
+    return data.decode(errors="replace").strip()
+
+
+def mock_measurement_value(v, freq, direction_factor, vstart, vend):
+    """モックモードの擬似データ (元の式のまま)。"""
+    center = 0.0
+    sigma = max(abs(vend - vstart) / 6.0, 0.5)
+    base_c = 1.2e-9 + (freq / 1e6) * 1.0e-10
+    peak = 2.8e-9 * math.exp(-((v - center) ** 2) / (2.0 * sigma * sigma))
+    slope = 1.5e-10 * (v - center) * direction_factor
+    c = max(base_c + peak + slope, 1e-12)
+    d = 0.008 + 0.002 * math.cos(v * 1.2 + freq / 1e6) + 0.001 * direction_factor
+    g = (2.0 * math.pi * freq) * c * d
+    return c, d, g
+
+
+def _sweep_voltages(vstart, vend):
+    step = (vend - vstart) / (N_POINTS - 1)
+    forward = [round(vstart + i * step, 9) for i in range(N_POINTS)]
+    return forward, list(reversed(forward)), step
+
+
+def _run_mock(settings, results, logger, progress, abort_event):
+    vstart, vend = settings["Vstart"], settings["Vend"]
+    voltages_forward, voltages_reverse, _step = _sweep_voltages(vstart, vend)
+    logger.info("モックモード: 実機には接続せず、擬似データを生成します。")
+    done = 0
+    total = len(FREQ_LIST) * 2 * N_POINTS
+    for f in FREQ_LIST:
+        for direction, voltages, factor in (
+            ("forward", voltages_forward, 1.0),
+            ("reverse", voltages_reverse, -1.0),
+        ):
+            logger.info("freq = {:.0f} Hz {} 開始".format(f, direction))
+            for v in voltages:
+                if abort_event is not None and abort_event.is_set():
+                    return True
+                c, d, g = mock_measurement_value(v, f, factor, vstart, vend)
+                results[f][direction].append((v, c, d, g))
+                done += 1
+                if progress is not None:
+                    progress(done, total, "{:.0f}Hz {}".format(f, direction))
+    return False
+
+
+def _run_instrument(settings, results, logger, progress, abort_event):
+    """実機測定。戻り値 (idn, aborted)。
+
+    エラー・中断時も finally で必ず BIAS:VOLT 0 / BIAS:STATE OFF を試みて
+    からソケットを閉じる (安全側の修正)。
+    """
+    vstart, vend = settings["Vstart"], settings["Vend"]
+    voltages_forward, voltages_reverse, _step = _sweep_voltages(vstart, vend)
+    total = len(FREQ_LIST) * 2 * N_POINTS
+    done = 0
+    aborted = False
+    idn = ""
+    sock = socket.create_connection((settings["ip"], settings["port"]), timeout=10)
+    try:
+        scpi_send(sock, "*IDN?")
+        idn = scpi_recv_line(sock)
+        logger.info("Instrument IDN: {}".format(idn))
+
+        # 共通初期設定 (元コードと同一)
+        scpi_send(sock, ":FUNC:IMP:TYPE CPD")  # Cp, D (parallel)
+        scpi_send(sock, ":VOLT {}".format(settings["vac"]))  # AC amplitude (Vrms)
+        scpi_send(sock, ":FUNC:RANG:AUTO ON")
+        scpi_send(sock, ":APER MED")
+        scpi_send(sock, ":BIAS:STATE ON")  # 内部バイアス有効
+        scpi_send(sock, ":INIT:CONT OFF")  # single trigger モード
+        scpi_send(sock, ":ABOR")
+
+        for f in FREQ_LIST:
+            if aborted:
+                break
+            scpi_send(sock, ":FREQ {}".format(f))
+            omega = 2.0 * math.pi * f
+            for direction, voltages in (
+                ("forward", voltages_forward),
+                ("reverse", voltages_reverse),
+            ):
+                logger.info("freq = {:.0f} Hz {} 開始".format(f, direction))
+                for v in voltages:
+                    if abort_event is not None and abort_event.is_set():
+                        aborted = True
+                        logger.warning("中断要求を受けました。測定を停止します。")
+                        break
+                    scpi_send(sock, ":BIAS:VOLT {}".format(v))
+                    time.sleep(0.02)  # 安定待ち
+                    scpi_send(sock, ":ABOR")
+                    scpi_send(sock, ":INIT")
+                    scpi_send(sock, "*TRG")
+                    scpi_send(sock, ":FETC?")
+                    raw = scpi_recv_line(sock)
+                    try:
+                        parts = raw.split(",")
+                        c = float(parts[0])
+                        d = float(parts[1]) if len(parts) > 1 else 0.0
+                    except Exception as exc:
+                        logger.warning(
+                            "Parse error for data: {!r} -> {}".format(raw, exc)
+                        )
+                        c = float("nan")
+                        d = float("nan")
+                    g = omega * c * d  # 並列伝導度推定
+                    results[f][direction].append((v, c, d, g))
+                    done += 1
+                    if progress is not None:
+                        progress(done, total, "{:.0f}Hz {}".format(f, direction))
+                if aborted:
+                    break
+    finally:
+        # エラー・中断・正常終了のいずれでもバイアスを落としてから閉じる
+        for cmd in (":BIAS:VOLT 0", ":BIAS:STATE OFF"):
+            try:
+                scpi_send(sock, cmd)
+            except Exception as exc:
+                logger.warning("{} の送信に失敗しました: {}".format(cmd, exc))
+        try:
+            sock.close()
+        except Exception:
+            pass
+        logger.info("BIASをOFFにしました (0V / STATE OFF)。")
+    return idn, aborted
+
+
+# ----------------------------------------------------------------------
+# 出力 (CSV / PNG / PDF)
+# ----------------------------------------------------------------------
+def _unique_out_dir(base_dir, safe_device, time_tag):
+    candidate = os.path.join(
+        base_dir, "cvgv_report_{}_{}".format(safe_device, time_tag)
+    )
+    if not os.path.exists(candidate):
+        return candidate
+    for i in range(2, 100):
+        alt = "{}_{}".format(candidate, i)
+        if not os.path.exists(alt):
+            return alt
+    return candidate
+
+
+def write_csv(csv_path, settings, results, time_tag, aborted, d_warnings):
+    """CSV 保存。元の列に D 列を追加した (v0.1.0 で形式変更)。
+
+    中断で欠けた点は空欄になる。reverse は電圧で対応付ける。
+    """
+    voltages_forward, _rev, step = _sweep_voltages(
+        settings["Vstart"], settings["Vend"]
+    )
+    header = ["Vg"]
+    for f in FREQ_LIST:
+        header += [
+            "C_{}Hz_forward[F]".format(int(f)),
+            "G_{}Hz_forward[S]".format(int(f)),
+            "D_{}Hz_forward".format(int(f)),
+        ]
+    for f in FREQ_LIST:
+        header += [
+            "C_{}Hz_reverse[F]".format(int(f)),
+            "G_{}Hz_reverse[S]".format(int(f)),
+            "D_{}Hz_reverse".format(int(f)),
+        ]
+
+    by_voltage = {}
+    for f in FREQ_LIST:
+        for direction in ("forward", "reverse"):
+            by_voltage[(f, direction)] = {
+                round(p[0], 9): p for p in results[f][direction]
+            }
+
+    with open(csv_path, "w", newline="", encoding="utf-8") as cf:
+        writer = csv.writer(cf)
+        writer.writerow(["Device", settings["device_name"]])
+        writer.writerow(["Timestamp", time_tag])
+        writer.writerow(["Version", __version__])
+        writer.writerow(
+            [
+                "Settings",
+                "Vstart={}, Vend={}, points={}, step={:.6f}, vac={}V, "
+                "eps_r={}, mock={}, aborted={}".format(
+                    settings["Vstart"], settings["Vend"], N_POINTS, step,
+                    settings["vac"], settings["eps_r"],
+                    settings["mock_mode"], aborted,
+                ),
+            ]
+        )
+        for w in d_warnings:
+            writer.writerow(["Warning", format_d_warning(w)])
+        writer.writerow([])
+        writer.writerow(header)
+        for v in voltages_forward:
+            row = [v]
+            for direction in ("forward", "reverse"):
+                for f in FREQ_LIST:
+                    point = by_voltage[(f, direction)].get(round(v, 9))
+                    if point is None:
+                        row += ["", "", ""]
+                    else:
+                        row += [point[1], point[3], point[2]]
+            writer.writerow(row)
+
+
+def _plot_all_sweeps(png_path, settings, results, value_index, ylabel, title):
+    """全8スイープ重ね描き。y軸は外れ値に引っ張られない頑健範囲。"""
+    colors = ["C0", "C1", "C2", "C3"]
+    all_values = []
+    for f in FREQ_LIST:
+        for direction in ("forward", "reverse"):
+            all_values += [p[value_index] for p in results[f][direction]]
+    lo, hi, clipped = robust_ylim(all_values)
+
+    plt.figure(figsize=(8, 5))
+    plotted = False
+    for idx, f in enumerate(FREQ_LIST):
+        for direction, style in (("forward", "-"), ("reverse", "--")):
+            points = results[f][direction]
+            if not points:
+                continue
+            plt.plot(
+                [p[0] for p in points],
+                [p[value_index] for p in points],
+                linestyle=style,
+                color=colors[idx],
+                label="{}Hz {}".format(int(f), direction),
+            )
+            plotted = True
+    plt.xlabel("Gate Bias Vg [V]")
+    plt.ylabel(ylabel)
+    plt.title("{} - {}".format(title, settings["device_name"]))
+    plt.ylim(lo, hi)
+    if clipped:
+        plt.figtext(
+            0.01, 0.01,
+            "y-limits: robust (0.5-99.5 percentile); outlier points may be clipped",
+            fontsize=7, color="#555555",
+        )
+    if plotted:
+        plt.legend(fontsize="small")
+    plt.grid(True)
+    plt.tight_layout()
+    plt.savefig(png_path, dpi=300)
+    plt.close()
+    return clipped
+
+
+def write_pdf(pdf_path, settings, results, time_tag, idn, aborted,
+              d_warnings, png_cv, png_gv, thickness):
+    _fwd, _rev, step = _sweep_voltages(settings["Vstart"], settings["Vend"])
+    area_m2 = (
+        area_to_m2(settings["area_val"], settings["area_unit"])
+        if settings["area_val"] is not None
+        else None
+    )
+    with PdfPages(pdf_path) as pdf:
+        plt.figure(figsize=(8.27, 11.69))
+        plt.axis("off")
+        lines = [
+            "Device: {}".format(settings["device_name"]),
+            "Timestamp: {}".format(time_tag),
+            "Program version: {}".format(__version__),
+            "Mock mode: {}".format(settings["mock_mode"]),
+            "Aborted: {}".format(aborted),
+            "Instrument IDN: {}".format(idn or "(mock / unknown)"),
+            "",
+            "Measurement settings:",
+            "  Sweep: {} V -> {} V (points = {}, step = {:.6f} V)".format(
+                settings["Vstart"], settings["Vend"], N_POINTS, step
+            ),
+            "  Frequencies: {}".format(
+                ", ".join("{}Hz".format(int(f)) for f in FREQ_LIST)
+            ),
+            "  AC amplitude: {} V rms".format(settings["vac"]),
+            "  Aperture: MED",
+            "  Bias: internal (Option 001) used",
+            "",
+            "  Area input: {} {}".format(settings["area_val"], settings["area_unit"]),
+            "  eps_r used: {}".format(settings["eps_r"]),
+            "",
+            "Notes:",
+            "  - C from :FETC? (Cp) and D from :FETC? (dissipation).",
+            "  - Gp estimated as G = 2pi f C D (parallel model).",
+            "  - CSV includes D columns (format changed in v0.1.0).",
+            "  - Plot y-limits use a robust percentile range;",
+            "    outlier/noise points may be clipped in the figures",
+            "    (all points remain in the CSV).",
+        ]
+        if d_warnings:
+            lines += ["", "Warnings (Cp unreliable where |D| is large):"]
+            lines += ["  - " + format_d_warning(w) for w in d_warnings]
+        plt.text(0.02, 0.98, "\n".join(lines), va="top", fontsize=10,
+                 family="monospace")
+        pdf.savefig()
+        plt.close()
+
+        for png in (png_cv, png_gv):
+            img = plt.imread(png)
+            plt.figure(figsize=(8.27, 11.69))
+            plt.imshow(img)
+            plt.axis("off")
+            pdf.savefig()
+            plt.close()
+
+        plt.figure(figsize=(8.27, 11.69))
+        plt.axis("off")
+        lines = [
+            "Estimated oxide thickness (parallel-plate approximation):",
+            "",
+            "Method: C estimate = 95th percentile of Cp points with",
+            "  C > 0 and |D| <= {:g} (forward+reverse combined);".format(
+                D_WARN_THRESHOLD
+            ),
+            "  t_ox = eps0 * eps_r * A / C_estimate.",
+            "  (Single noisy Cmax points no longer dominate.)",
+            "",
+        ]
+        if area_m2 is None:
+            lines.append(
+                "Gate area not provided or invalid -> thickness not calculated."
+            )
+        else:
+            for f in FREQ_LIST:
+                t_nm, c_est, n_used, n_excluded = thickness[f]
+                lines.append(
+                    "  freq {} Hz : t_ox = {:.3f} nm "
+                    "(C_est={:.3e} F, used {} pts, excluded {} pts)".format(
+                        int(f), t_nm, c_est, n_used, n_excluded
+                    )
+                )
+        plt.text(0.02, 0.98, "\n".join(lines), va="top", fontsize=10,
+                 family="monospace")
+        pdf.savefig()
+        plt.close()
+
+
+def run_measurement(settings, log_callback=None, progress_callback=None,
+                    abort_event=None):
+    """測定からレポート生成までを実行する。GUI からもテストからも呼べる。
+
+    戻り値: out_dir / csv_file / png_cv / png_gv / pdf_report / log_file /
+    results / d_warnings / aborted / idn を含む dict。
+    測定エラー時は MeasurementError (out_dir・log_path 付き) を送出する。
+    中断時はそこまでのデータでレポートを作り、aborted=True で返す。
+    """
+    safe_device = sanitize_device_name(settings["device_name"])
+    base_dir = settings.get("output_base_dir") or os.getcwd()
+    os.makedirs(base_dir, exist_ok=True)
+    time_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
+    out_dir = _unique_out_dir(base_dir, safe_device, time_tag)
+    os.makedirs(out_dir, exist_ok=True)
+
+    csv_file = os.path.join(
+        out_dir, "{}_multifreq_cv_{}.csv".format(safe_device, time_tag))
+    png_cv = os.path.join(
+        out_dir, "{}_CV_all_{}.png".format(safe_device, time_tag))
+    png_gv = os.path.join(
+        out_dir, "{}_GV_all_{}.png".format(safe_device, time_tag))
+    pdf_report = os.path.join(
+        out_dir, "{}_report_{}.pdf".format(safe_device, time_tag))
+    log_file = os.path.join(
+        out_dir, "{}_log_{}.log".format(safe_device, time_tag))
+
+    logger = RunLogger(log_file, callback=log_callback)
+    results = {f: {"forward": [], "reverse": []} for f in FREQ_LIST}
+    _fwd, _rev, step = _sweep_voltages(settings["Vstart"], settings["Vend"])
+    idn = ""
+    aborted = False
+    try:
+        logger.info("E4980B 自動 C-V/G-V 測定 v{} 開始".format(__version__))
+        logger.info(
+            "設定: device={!r} ip={} port={} Vstart={} Vend={} points={} "
+            "step={:.6f} freqs={} vac={}Vrms area={} {} eps_r={} mock={}".format(
+                settings["device_name"], settings["ip"], settings["port"],
+                settings["Vstart"], settings["Vend"], N_POINTS, step,
+                [int(f) for f in FREQ_LIST], settings["vac"],
+                settings["area_val"], settings["area_unit"],
+                settings["eps_r"], settings["mock_mode"],
+            )
+        )
+        logger.info("出力フォルダ: {}".format(out_dir))
+        try:
+            if settings["mock_mode"]:
+                aborted = _run_mock(
+                    settings, results, logger, progress_callback, abort_event)
+            else:
+                idn, aborted = _run_instrument(
+                    settings, results, logger, progress_callback, abort_event)
+        except Exception as exc:
+            logger.error("通信/測定中にエラー: {}".format(exc))
+            raise MeasurementError(
+                "通信/測定中にエラー: {}".format(exc),
+                out_dir=out_dir, log_path=log_file,
+            ) from exc
+
+        if aborted:
+            logger.warning("測定は中断されました。そこまでのデータでレポートを作成します。")
+
+        d_warnings = collect_d_warnings(results)
+        for w in d_warnings:
+            logger.warning(
+                "D警告: " + format_d_warning(w)
+                + " (|D|が大きい点のCpはリーク支配で信用できません)"
+            )
+
+        write_csv(csv_file, settings, results, time_tag, aborted, d_warnings)
+        logger.info("CSV saved: {}".format(csv_file))
+
+        clipped_cv = _plot_all_sweeps(
+            png_cv, settings, results, 1, "Cp [F]", "C-V (all 8 sweeps)")
+        logger.info("Saved C-V plot: {}{}".format(
+            png_cv, " (y軸は頑健範囲・外れ値クリップあり)" if clipped_cv else ""))
+        clipped_gv = _plot_all_sweeps(
+            png_gv, settings, results, 3, "Gp [S]", "G-V (all 8 sweeps)")
+        logger.info("Saved G-V plot: {}{}".format(
+            png_gv, " (y軸は頑健範囲・外れ値クリップあり)" if clipped_gv else ""))
+
+        area_m2 = (
+            area_to_m2(settings["area_val"], settings["area_unit"])
+            if settings["area_val"] is not None
+            else None
+        )
+        thickness = estimate_oxide_thickness(results, area_m2, settings["eps_r"])
+        write_pdf(pdf_report, settings, results, time_tag, idn, aborted,
+                  d_warnings, png_cv, png_gv, thickness)
+        logger.info("PDF report saved: {}".format(pdf_report))
+        logger.info("すべて完了しました。")
+        return {
+            "out_dir": out_dir,
+            "csv_file": csv_file,
+            "png_cv": png_cv,
+            "png_gv": png_gv,
+            "pdf_report": pdf_report,
+            "log_file": log_file,
+            "results": results,
+            "d_warnings": d_warnings,
+            "aborted": aborted,
+            "idn": idn,
+        }
+    finally:
+        logger.close()
+
+
+# ----------------------------------------------------------------------
+# GUI (測定後も開いたまま。次の測定をそのまま開始できる)
+# ----------------------------------------------------------------------
+def open_path(path):
+    """フォルダ/ファイルを既定のアプリで開く。"""
+    if hasattr(os, "startfile"):  # Windows
+        os.startfile(path)
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", path])
+    else:
+        subprocess.Popen(["xdg-open", path])
+
+
+class App:
+    FIELDS = [
+        ("E4980B IP", "ip"),
+        ("Port", "port"),
+        ("Device name", "device_name"),
+        ("Vstart [V]", "vstart"),
+        ("Vend [V]", "vend"),
+        ("Gate area", "area"),
+        ("Area unit", "area_unit"),
+        ("AC amplitude [Vrms]", "vac"),
+        ("Oxide εr", "eps_r"),
+    ]
+
+    def __init__(self, root, config, config_path, config_note=None):
+        self.root = root
+        self.config_path = config_path
+        self.queue = queue.Queue()
+        self.abort_event = None
+        self.worker = None
+        self.running = False
+        self.close_after_done = False
+        self.last_out_dir = None
+        self.last_pdf = None
+        self._save_job = None
+        self._loading = True
+
+        root.title("E4980B 自動 C-V/G-V 測定 v{}".format(__version__))
+        root.minsize(640, 560)
+
+        form = ttk.Frame(root, padding=12)
+        form.pack(fill="both", expand=True)
+        form.columnconfigure(1, weight=1)
+        form.rowconfigure(16, weight=1)
+
+        ttk.Label(
+            form,
+            text="E4980B 自動 C-V/G-V 測定 v{}".format(__version__),
+            font=("Segoe UI", 12, "bold"),
+        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 10))
+
+        def _text(value):
+            return "" if value is None else str(value)
+
+        self.vars = {
+            "ip": tk.StringVar(value=_text(config.get("ip"))),
+            "port": tk.StringVar(value=_text(config.get("port"))),
+            "device_name": tk.StringVar(value=_text(config.get("device_name"))),
+            "vstart": tk.StringVar(value=_text(config.get("vstart"))),
+            "vend": tk.StringVar(value=_text(config.get("vend"))),
+            "area": tk.StringVar(value=_text(config.get("area"))),
+            "area_unit": tk.StringVar(value=_text(config.get("area_unit")) or "cm2"),
+            "vac": tk.StringVar(value=_text(config.get("vac"))),
+            "eps_r": tk.StringVar(value=_text(config.get("eps_r"))),
+        }
+        self.mock_var = tk.BooleanVar(value=bool(config.get("mock_mode")))
+        self.output_var = tk.StringVar(value=_text(config.get("output_base_dir")))
+
+        self.widgets = {}
+        for row, (label_text, key) in enumerate(self.FIELDS, start=1):
+            ttk.Label(form, text=label_text).grid(
+                row=row, column=0, sticky="w", padx=(0, 8), pady=3)
+            if key == "area_unit":
+                widget = ttk.Combobox(
+                    form, textvariable=self.vars[key],
+                    values=("mm2", "cm2", "m2"), state="readonly", width=22)
+            else:
+                widget = ttk.Entry(form, textvariable=self.vars[key], width=24)
+            widget.grid(row=row, column=1, columnspan=2, sticky="ew", pady=3)
+            self.widgets[key] = widget
+
+        row = len(self.FIELDS) + 1
+        ttk.Label(form, text="出力フォルダ").grid(
+            row=row, column=0, sticky="w", padx=(0, 8), pady=3)
+        self.output_entry = ttk.Entry(form, textvariable=self.output_var)
+        self.output_entry.grid(row=row, column=1, sticky="ew", pady=3)
+        self.browse_button = ttk.Button(
+            form, text="参照…", command=self._browse_output)
+        self.browse_button.grid(row=row, column=2, sticky="e", padx=(8, 0), pady=3)
+
+        row += 1
+        self.mock_check = ttk.Checkbutton(
+            form, text="モックモードで実行する（実機に接続しない）",
+            variable=self.mock_var)
+        self.mock_check.grid(row=row, column=0, columnspan=3, sticky="w", pady=(6, 2))
+        ttk.Label(
+            form,
+            text="面積は空欄なら省略できます。設定は自動で保存され、次回起動時に復元されます。",
+            foreground="#555555",
+        ).grid(row=row + 1, column=0, columnspan=3, sticky="w", pady=(0, 6))
+
+        row += 2
+        button_frame = ttk.Frame(form)
+        button_frame.grid(row=row, column=0, columnspan=3, sticky="ew", pady=(2, 6))
+        self.start_button = ttk.Button(
+            button_frame, text="測定開始", command=self._start)
+        self.start_button.pack(side="left")
+        self.stop_button = ttk.Button(
+            button_frame, text="停止", command=self._stop, state="disabled")
+        self.stop_button.pack(side="left", padx=(8, 0))
+        self.open_folder_button = ttk.Button(
+            button_frame, text="出力フォルダを開く",
+            command=lambda: self._open(self.last_out_dir), state="disabled")
+        self.open_folder_button.pack(side="right")
+        self.open_pdf_button = ttk.Button(
+            button_frame, text="PDFを開く",
+            command=lambda: self._open(self.last_pdf), state="disabled")
+        self.open_pdf_button.pack(side="right", padx=(0, 8))
+
+        row += 1
+        self.progress = ttk.Progressbar(form, mode="determinate", maximum=100)
+        self.progress.grid(row=row, column=0, columnspan=3, sticky="ew", pady=(0, 4))
+        self.status_var = tk.StringVar(value="必要事項を入力してください。")
+        ttk.Label(form, textvariable=self.status_var).grid(
+            row=row + 1, column=0, columnspan=3, sticky="w", pady=(0, 6))
+
+        self.log_text = tk.Text(form, height=12, state="disabled", wrap="word")
+        self.log_text.grid(row=16, column=0, columnspan=3, sticky="nsew")
+        scrollbar = ttk.Scrollbar(form, orient="vertical",
+                                  command=self.log_text.yview)
+        scrollbar.grid(row=16, column=3, sticky="ns")
+        self.log_text.configure(yscrollcommand=scrollbar.set)
+
+        for var in list(self.vars.values()) + [self.mock_var, self.output_var]:
+            var.trace_add("write", self._schedule_config_save)
+        self._loading = False
+
+        if config_note:
+            self._append_log(config_note)
+        self._append_log("config: {}".format(self.config_path))
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
+        root.after(100, self._poll_queue)
+
+    # ---- config ----
+    def _raw_fields(self):
+        return {key: var.get() for key, var in self.vars.items()}
+
+    def _schedule_config_save(self, *_args):
+        if self._loading:
+            return
+        if self._save_job is not None:
+            self.root.after_cancel(self._save_job)
+        self._save_job = self.root.after(600, self._save_config_quiet)
+
+    def _save_config_quiet(self):
+        self._save_job = None
+        try:
+            settings = parse_settings(
+                self._raw_fields(), self.mock_var.get(), self.output_var.get())
+        except ValueError:
+            return  # 入力途中の不正値は保存せず、最後の正常値を残す
+        try:
+            save_config(config_from_settings(settings), self.config_path)
+        except OSError as exc:
+            self._append_log("config 保存に失敗しました: {}".format(exc))
+
+    # ---- 操作 ----
+    def _browse_output(self):
+        chosen = filedialog.askdirectory(
+            title="出力フォルダ (この中に測定ごとのフォルダを作ります)",
+            initialdir=self.output_var.get() or os.getcwd(),
+        )
+        if chosen:
+            self.output_var.set(chosen)
+            self._save_config_quiet()
+
+    def _open(self, path):
+        if not path:
+            return
+        try:
+            open_path(path)
+        except OSError as exc:
+            messagebox.showerror("開けませんでした", str(exc), parent=self.root)
+
+    def _append_log(self, line):
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", line + "\n")
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+
+    def _set_running(self, running):
+        self.running = running
+        state = "disabled" if running else "normal"
+        for widget in self.widgets.values():
+            if isinstance(widget, ttk.Combobox):
+                widget.configure(state="disabled" if running else "readonly")
+            else:
+                widget.configure(state=state)
+        self.output_entry.configure(state=state)
+        self.browse_button.configure(state=state)
+        self.mock_check.configure(state=state)
+        self.start_button.configure(state="disabled" if running else "normal")
+        self.stop_button.configure(state="normal" if running else "disabled")
+
+    def _start(self):
+        if self.running:
+            return
+        try:
+            settings = parse_settings(
+                self._raw_fields(), self.mock_var.get(), self.output_var.get())
+        except ValueError as exc:
+            messagebox.showerror("入力エラー", str(exc), parent=self.root)
+            return
+        try:
+            save_config(config_from_settings(settings), self.config_path)
+        except OSError as exc:
+            self._append_log("config 保存に失敗しました: {}".format(exc))
+        self.abort_event = threading.Event()
+        self._set_running(True)
+        self.progress.configure(value=0)
+        self.status_var.set("測定中…")
+        self._append_log("---- 測定開始 ----")
+
+        def log_callback(line):
+            self.queue.put(("log", line))
+
+        def progress_callback(done, total, label):
+            self.queue.put(("progress", done, total, label))
+
+        def worker():
+            try:
+                result = run_measurement(
+                    settings,
+                    log_callback=log_callback,
+                    progress_callback=progress_callback,
+                    abort_event=self.abort_event,
+                )
+                self.queue.put(("done", result))
+            except Exception as exc:  # MeasurementError 含む
+                self.queue.put(("error", exc))
+
+        self.worker = threading.Thread(target=worker, daemon=True)
+        self.worker.start()
+
+    def _stop(self):
+        if self.abort_event is not None:
+            self.abort_event.set()
+            self.stop_button.configure(state="disabled")
+            self.status_var.set("停止中… (現在の点の測定後に止まります)")
+            self._append_log("停止を要求しました。")
+
+    def _poll_queue(self):
+        try:
+            while True:
+                item = self.queue.get_nowait()
+                kind = item[0]
+                if kind == "log":
+                    self._append_log(item[1])
+                elif kind == "progress":
+                    _k, done, total, label = item
+                    self.progress.configure(
+                        value=(100.0 * done / total) if total else 0)
+                    self.status_var.set(
+                        "測定中… {} ({}/{})".format(label, done, total))
+                elif kind == "done":
+                    self._on_done(item[1])
+                elif kind == "error":
+                    self._on_error(item[1])
+        except queue.Empty:
+            pass
+        self.root.after(100, self._poll_queue)
+
+    def _on_done(self, result):
+        self._set_running(False)
+        self.last_out_dir = result["out_dir"]
+        self.last_pdf = result["pdf_report"]
+        self.open_folder_button.configure(state="normal")
+        self.open_pdf_button.configure(state="normal")
+        if result["aborted"]:
+            self.status_var.set("中断しました。レポートは保存済みです。次の測定を開始できます。")
+        else:
+            self.status_var.set("完了しました。次の測定を開始できます。")
+        if result["d_warnings"]:
+            self._append_log(
+                "警告: |D| が大きい点があります。ログとレポートの警告を確認してください。")
+
+    def _on_error(self, exc):
+        self._set_running(False)
+        out_dir = getattr(exc, "out_dir", None)
+        if out_dir:
+            self.last_out_dir = out_dir
+            self.open_folder_button.configure(state="normal")
+        self.status_var.set("エラーで停止しました。設定を見直して再開できます。")
+        self._append_log("エラー: {}".format(exc))
+        messagebox.showerror("測定エラー", str(exc), parent=self.root)
+
+    def _on_close(self):
+        if self.running:
+            if not messagebox.askyesno(
+                "測定中です",
+                "測定を中断して終了しますか?\n"
+                "(バイアスをOFFにしてから終了します)",
+                parent=self.root,
+            ):
+                return
+            self.close_after_done = True
+            self._stop()
+            # 完了を待ってから閉じる
+            self.root.after(200, self._close_when_done)
+            return
+        self._save_config_quiet()
+        self.root.destroy()
+
+    def _close_when_done(self):
+        if self.running:
+            self.root.after(200, self._close_when_done)
+            return
+        self._save_config_quiet()
+        self.root.destroy()
+
+
+def main():
+    if tk is None:
+        raise SystemExit("tkinter が利用できない環境です。GUI を起動できません。")
+    config_path = default_config_path()
+    config, note = load_config(config_path)
+    root = tk.Tk()
+    App(root, config, config_path, config_note=note)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
