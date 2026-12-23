@@ -1,4 +1,4 @@
-"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.5.0)
+"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.5.1)
 
 Keysight E4980B を LAN (socket 5025) 経由で制御し、C-V / G-V を自動測定する。
 - 周波数: 1MHz, 100kHz, 10kHz, 1kHz。各周波数で順方向・逆方向の計8スイープ。
@@ -42,7 +42,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 CONFIG_SCHEMA_VERSION = 1
 
 N_POINTS = 201
@@ -154,19 +154,37 @@ def download_update(asset, dest_path, timeout=60):
 
 
 def build_updater_script(pid, new_exe, current_exe):
-    """本体終了を待って exe を差し替え、再起動するバッチの内容。"""
+    """本体終了を待って exe を差し替え、再起動するバッチの内容。
+
+    30秒待っても本体が終わらなければ諦めて進み、差し替えは数回リトライする。
+    経過は exe と同じフォルダの update.log に残す。
+    """
+    log = os.path.join(os.path.dirname(current_exe), "update.log")
     return (
         "@echo off\r\n"
+        'echo updater start %DATE% %TIME% >> "{log}"\r\n'
+        "set /a tries=0\r\n"
         ":wait\r\n"
         'tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul\r\n'
-        "if not errorlevel 1 (\r\n"
-        "  timeout /t 1 /nobreak >nul\r\n"
-        "  goto wait\r\n"
-        ")\r\n"
-        'move /y "{new}" "{current}" >nul\r\n'
+        "if errorlevel 1 goto replace\r\n"
+        "set /a tries+=1\r\n"
+        "if %tries% GEQ 30 goto replace\r\n"
+        "timeout /t 1 /nobreak >nul\r\n"
+        "goto wait\r\n"
+        ":replace\r\n"
+        "set /a tries=0\r\n"
+        ":move\r\n"
+        'move /y "{new}" "{current}" >> "{log}" 2>&1\r\n'
+        "if not errorlevel 1 goto launch\r\n"
+        "set /a tries+=1\r\n"
+        "if %tries% GEQ 10 goto launch\r\n"
+        "timeout /t 1 /nobreak >nul\r\n"
+        "goto move\r\n"
+        ":launch\r\n"
+        'echo launching >> "{log}"\r\n'
         'start "" "{current}"\r\n'
         'del "%~f0"\r\n'
-    ).format(pid=pid, new=new_exe, current=current_exe)
+    ).format(pid=pid, new=new_exe, current=current_exe, log=log)
 
 
 class MeasurementError(Exception):
@@ -1356,11 +1374,23 @@ class App:
     def _apply_update(self, script_path):
         self._append_log("更新を適用して再起動します。")
         self._save_config_quiet()
-        subprocess.Popen(
-            ["cmd", "/c", script_path],
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        self.root.destroy()
+        try:
+            subprocess.Popen(
+                ["cmd", "/c", script_path],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                close_fds=True,
+            )
+        except OSError as exc:
+            self._append_log("更新スクリプトの起動に失敗しました: {}".format(exc))
+            messagebox.showerror(
+                "更新に失敗しました",
+                "更新スクリプトを起動できませんでした: {}\n"
+                "ダウンロード済みの .exe.new を手動で置き換えてください。".format(exc),
+                parent=self.root)
+            return
+        # ウィンドウ破棄だけではプロセスが残ることがあるため強制終了する
+        # (config は保存済み、測定中は更新ダイアログを出さない想定)
+        os._exit(0)
 
     # ---- config ----
     def _raw_fields(self):
