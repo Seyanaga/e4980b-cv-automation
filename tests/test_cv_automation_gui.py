@@ -207,5 +207,18 @@ class MockRunTest(unittest.TestCase):
             self.assertTrue(os.path.isfile(result["csv_file"]))
 
 
+class TestWrapPdfLines(unittest.TestCase):
+    def test_long_lines_wrapped(self):
+        lines = [
+            "  - 1000Hz reverse: |D|>1 at 201/201 points (max |D|=1.76e+05); "
+            "Cp at those points is unreliable (leakage-dominated)",
+            "short",
+        ]
+        wrapped = app._wrap_pdf_lines(lines)
+        self.assertTrue(all(len(line) <= 92 for line in wrapped))
+        self.assertIn("short", wrapped)
+        self.assertGreater(len(wrapped), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
