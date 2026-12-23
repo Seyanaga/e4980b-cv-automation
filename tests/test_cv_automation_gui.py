@@ -233,5 +233,14 @@ class TestUpdateCheck(unittest.TestCase):
         self.assertFalse(app.is_newer_version("v0.1.2", current="0.2.0"))
 
 
+class TestSelfUpdate(unittest.TestCase):
+    def test_updater_script(self):
+        script = app.build_updater_script(
+            1234, r"C:\lab\app.exe.new", r"C:\lab\app.exe")
+        self.assertIn("PID eq 1234", script)
+        self.assertIn(r'move /y "C:\lab\app.exe.new" "C:\lab\app.exe"', script)
+        self.assertIn(r'start "" "C:\lab\app.exe"', script)
+
+
 if __name__ == "__main__":
     unittest.main()
