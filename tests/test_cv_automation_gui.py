@@ -220,5 +220,18 @@ class TestWrapPdfLines(unittest.TestCase):
         self.assertGreater(len(wrapped), 2)
 
 
+class TestUpdateCheck(unittest.TestCase):
+    def test_parse_version(self):
+        self.assertEqual(app.parse_version("v0.2.0"), (0, 2, 0))
+        self.assertEqual(app.parse_version("1.0"), (1, 0, 0))
+        self.assertIsNone(app.parse_version("latest"))
+
+    def test_is_newer(self):
+        self.assertTrue(app.is_newer_version("v0.2.1", current="0.2.0"))
+        self.assertTrue(app.is_newer_version("v1.0.0", current="0.9.9"))
+        self.assertFalse(app.is_newer_version("v0.2.0", current="0.2.0"))
+        self.assertFalse(app.is_newer_version("v0.1.2", current="0.2.0"))
+
+
 if __name__ == "__main__":
     unittest.main()
