@@ -1,4 +1,4 @@
-"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.5.2)
+"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.5.3)
 
 Keysight E4980B を LAN (socket 5025) 経由で制御し、C-V / G-V を自動測定する。
 - 周波数: 1MHz, 100kHz, 10kHz, 1kHz。各周波数で順方向・逆方向の計8スイープ。
@@ -42,7 +42,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 
-__version__ = "0.5.2"
+__version__ = "0.5.3"
 CONFIG_SCHEMA_VERSION = 1
 
 N_POINTS = 201
@@ -66,6 +66,7 @@ DEFAULT_CONFIG = {
     "output_base_dir": "",  # 空 = カレントフォルダ
     "ellip_thickness_nm": None,  # エリプソ膜厚 (空欄 = eps_r 推定なし)
     "check_updates": True,  # 起動時に GitHub Release の更新を確認する
+    "play_sound": True,  # 測定完了時にビープ音を鳴らす
 }
 
 
@@ -289,6 +290,7 @@ def config_from_settings(settings):
         "output_base_dir": settings.get("output_base_dir", ""),
         "ellip_thickness_nm": settings.get("ellip_thickness_nm"),
         "check_updates": settings.get("check_updates", True),
+        "play_sound": settings.get("play_sound", True),
     }
 
 
@@ -1193,6 +1195,16 @@ def open_path(path):
         subprocess.Popen(["xdg-open", path])
 
 
+def play_completion_sound():
+    """測定完了のビープ音 (Windows のみ、失敗しても無視)。"""
+    try:
+        import winsound
+        for freq in (880, 1175, 1568):
+            winsound.Beep(freq, 180)
+    except Exception:
+        pass
+
+
 class App:
     FIELDS = [
         ("E4980B IP", "ip"),
@@ -1277,7 +1289,11 @@ class App:
         self.mock_check = ttk.Checkbutton(
             form, text="モックモードで実行する（実機に接続しない）",
             variable=self.mock_var)
-        self.mock_check.grid(row=row, column=0, columnspan=3, sticky="w", pady=(6, 2))
+        self.mock_check.grid(row=row, column=0, columnspan=2, sticky="w", pady=(6, 2))
+        self.sound_var = tk.BooleanVar(value=bool(config.get("play_sound", True)))
+        self.sound_check = ttk.Checkbutton(
+            form, text="測定完了時に音を鳴らす", variable=self.sound_var)
+        self.sound_check.grid(row=row, column=2, sticky="e", pady=(6, 2))
         ttk.Label(
             form,
             text="面積は空欄なら省略できます。設定は自動で保存され、次回起動時に復元されます。",
@@ -1411,6 +1427,7 @@ class App:
             settings = parse_settings(
                 self._raw_fields(), self.mock_var.get(), self.output_var.get())
             settings["check_updates"] = self.check_updates
+            settings["play_sound"] = bool(self.sound_var.get())
         except ValueError:
             return  # 入力途中の不正値は保存せず、最後の正常値を残す
         try:
@@ -1462,6 +1479,7 @@ class App:
             settings = parse_settings(
                 self._raw_fields(), self.mock_var.get(), self.output_var.get())
             settings["check_updates"] = self.check_updates
+            settings["play_sound"] = bool(self.sound_var.get())
         except ValueError as exc:
             messagebox.showerror("入力エラー", str(exc), parent=self.root)
             return
@@ -1542,6 +1560,8 @@ class App:
             self.status_var.set("中断しました。レポートは保存済みです。次の測定を開始できます。")
         else:
             self.status_var.set("完了しました。次の測定を開始できます。")
+            if self.sound_var.get():
+                threading.Thread(target=play_completion_sound, daemon=True).start()
         if result["d_warnings"]:
             self._append_log(
                 "警告: |D| が大きい点があります。ログとレポートの警告を確認してください。")
