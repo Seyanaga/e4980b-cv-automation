@@ -1,4 +1,4 @@
-"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.1.0)
+"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.1.1)
 
 Keysight E4980B を LAN (socket 5025) 経由で制御し、C-V / G-V を自動測定する。
 - 周波数: 1MHz, 100kHz, 10kHz, 1kHz。各周波数で順方向・逆方向の計8スイープ。
@@ -21,6 +21,7 @@ import re
 import socket
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 from datetime import datetime
@@ -38,7 +39,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 CONFIG_SCHEMA_VERSION = 1
 
 N_POINTS = 201
@@ -735,7 +736,7 @@ def write_pdf(pdf_path, settings, results, time_tag, idn, aborted,
         if d_warnings:
             lines += ["", "Warnings (Cp unreliable where |D| is large):"]
             lines += ["  - " + format_d_warning(w) for w in d_warnings]
-        plt.text(0.02, 0.98, "\n".join(lines), va="top", fontsize=10,
+        plt.text(0.02, 0.98, "\n".join(_wrap_pdf_lines(lines)), va="top", fontsize=10,
                  family="monospace")
         pdf.savefig()
         plt.close()
@@ -774,10 +775,30 @@ def write_pdf(pdf_path, settings, results, time_tag, idn, aborted,
                         int(f), t_nm, c_est, n_used, n_excluded
                     )
                 )
-        plt.text(0.02, 0.98, "\n".join(lines), va="top", fontsize=10,
+        plt.text(0.02, 0.98, "\n".join(_wrap_pdf_lines(lines)), va="top", fontsize=10,
                  family="monospace")
         pdf.savefig()
         plt.close()
+
+
+def _wrap_pdf_lines(lines, width=92):
+    """PDF テキストページ用に長い行を折り返す (右端で見切れるのを防ぐ)。"""
+    wrapped = []
+    for line in lines:
+        if len(line) <= width:
+            wrapped.append(line)
+            continue
+        indent = line[: len(line) - len(line.lstrip())]
+        wrapped.extend(
+            textwrap.wrap(
+                line,
+                width=width,
+                subsequent_indent=indent + "  ",
+                break_long_words=False,
+                break_on_hyphens=False,
+            )
+        )
+    return wrapped
 
 
 def run_measurement(settings, log_callback=None, progress_callback=None,

@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.1 (2026-12-23)
+
+### Fixed
+
+- PDFレポートのテキストページで長い行（|D|警告、膜厚推定など）が
+  右端で見切れる問題を修正。92文字で折り返すようにした。
+
 ## v0.1.0 (2026-12-22)
 
 元の `CV_automation_GUI.py`（`legacy/CV_automation_GUI_original.py` に保存）を
