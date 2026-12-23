@@ -1,4 +1,4 @@
-"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.5.1)
+"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.5.2)
 
 Keysight E4980B を LAN (socket 5025) 経由で制御し、C-V / G-V を自動測定する。
 - 周波数: 1MHz, 100kHz, 10kHz, 1kHz。各周波数で順方向・逆方向の計8スイープ。
@@ -42,7 +42,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 
-__version__ = "0.5.1"
+__version__ = "0.5.2"
 CONFIG_SCHEMA_VERSION = 1
 
 N_POINTS = 201
@@ -162,6 +162,7 @@ def build_updater_script(pid, new_exe, current_exe):
     log = os.path.join(os.path.dirname(current_exe), "update.log")
     return (
         "@echo off\r\n"
+        "chcp 65001 >nul\r\n"
         'echo updater start %DATE% %TIME% >> "{log}"\r\n'
         "set /a tries=0\r\n"
         ":wait\r\n"
@@ -1224,7 +1225,6 @@ class App:
         form = ttk.Frame(root, padding=12)
         form.pack(fill="both", expand=True)
         form.columnconfigure(1, weight=1)
-        form.rowconfigure(16, weight=1)
 
         ttk.Label(
             form,
@@ -1245,6 +1245,8 @@ class App:
             "area_unit": tk.StringVar(value=_text(config.get("area_unit")) or "cm2"),
             "vac": tk.StringVar(value=_text(config.get("vac"))),
             "eps_r": tk.StringVar(value=_text(config.get("eps_r"))),
+            "ellip_thickness_nm": tk.StringVar(
+                value=_text(config.get("ellip_thickness_nm"))),
         }
         self.mock_var = tk.BooleanVar(value=bool(config.get("mock_mode")))
         self.output_var = tk.StringVar(value=_text(config.get("output_base_dir")))
@@ -1307,11 +1309,13 @@ class App:
         ttk.Label(form, textvariable=self.status_var).grid(
             row=row + 1, column=0, columnspan=3, sticky="w", pady=(0, 6))
 
+        log_row = row + 2
+        form.rowconfigure(log_row, weight=1)
         self.log_text = tk.Text(form, height=12, state="disabled", wrap="word")
-        self.log_text.grid(row=16, column=0, columnspan=3, sticky="nsew")
+        self.log_text.grid(row=log_row, column=0, columnspan=3, sticky="nsew")
         scrollbar = ttk.Scrollbar(form, orient="vertical",
                                   command=self.log_text.yview)
-        scrollbar.grid(row=16, column=3, sticky="ns")
+        scrollbar.grid(row=log_row, column=3, sticky="ns")
         self.log_text.configure(yscrollcommand=scrollbar.set)
 
         self._loading = False
@@ -1367,8 +1371,13 @@ class App:
             return
         script_path = os.path.join(
             os.path.dirname(current_exe), "update_e4980b.bat")
-        with open(script_path, "w", encoding="ascii", newline="") as fh:
-            fh.write(build_updater_script(os.getpid(), new_exe, current_exe))
+        try:
+            with open(script_path, "w", encoding="utf-8", newline="") as fh:
+                fh.write(build_updater_script(os.getpid(), new_exe, current_exe))
+        except Exception as exc:
+            self.queue.put(("log", "更新スクリプトの作成に失敗しました: {}".format(exc)))
+            self.queue.put(("update_failed", str(exc)))
+            return
         self.queue.put(("update_ready", script_path))
 
     def _apply_update(self, script_path):
