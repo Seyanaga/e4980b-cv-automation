@@ -259,5 +259,16 @@ class TestAnalyzeCv(unittest.TestCase):
         self.assertGreater(a["ratio"], 5)
 
 
+class TestEllipsometryEps(unittest.TestCase):
+    def test_eps_estimate(self):
+        # C_acc=1.12nF, A=0.0013cm2=1.3e-7m2, t=20nm -> eps_r ~ 19.5
+        analysis = {f: None for f in app.FREQ_LIST}
+        analysis[1e3] = {"c_acc": 1.12e-9}
+        est = app.estimate_eps_r_from_ellipsometry(analysis, 1.3e-7, 20.0)
+        self.assertAlmostEqual(est[1e3], 19.5, delta=0.3)
+        self.assertEqual(
+            app.estimate_eps_r_from_ellipsometry(analysis, None, 20.0), {})
+
+
 if __name__ == "__main__":
     unittest.main()
