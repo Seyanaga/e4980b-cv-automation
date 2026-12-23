@@ -1,4 +1,4 @@
-"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.3.0)
+"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.4.0)
 
 Keysight E4980B を LAN (socket 5025) 経由で制御し、C-V / G-V を自動測定する。
 - 周波数: 1MHz, 100kHz, 10kHz, 1kHz。各周波数で順方向・逆方向の計8スイープ。
@@ -42,7 +42,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 CONFIG_SCHEMA_VERSION = 1
 
 N_POINTS = 201
@@ -494,6 +494,112 @@ def estimate_oxide_thickness(results, area_m2, eps_r):
     return estimates
 
 
+
+def _usable_points(points):
+    return sorted(
+        (p for p in points
+         if p[1] is not None and math.isfinite(p[1]) and p[1] > 0
+         and p[2] is not None and math.isfinite(p[2])
+         and abs(p[2]) <= D_WARN_THRESHOLD),
+        key=lambda p: p[0],
+    )
+
+
+def _crossing_voltage(points, c_target):
+    """C が c_target を横切る電圧 (線形補間)。複数あれば中央のもの。"""
+    crossings = []
+    for (v1, c1, *_), (v2, c2, *_) in zip(points, points[1:]):
+        if (c1 - c_target) * (c2 - c_target) <= 0 and c1 != c2:
+            crossings.append(v1 + (v2 - v1) * (c_target - c1) / (c2 - c1))
+    if not crossings:
+        return float("nan")
+    return crossings[len(crossings) // 2]
+
+
+def _max_slope_voltage(points, window=5):
+    """|dC/dV| が最大になる電圧 (移動平均で平滑化した微分)。"""
+    if len(points) < window + 1:
+        return float("nan")
+    best_v, best_slope = float("nan"), -1.0
+    for i in range(len(points) - window):
+        v1, c1 = points[i][0], points[i][1]
+        v2, c2 = points[i + window][0], points[i + window][1]
+        if v2 == v1:
+            continue
+        slope = abs((c2 - c1) / (v2 - v1))
+        if slope > best_slope:
+            best_slope, best_v = slope, (v1 + v2) / 2
+    return best_v
+
+
+def analyze_cv(results):
+    """周波数ごとの解析サマリ。
+
+    C_acc / C_min は頑健パーセンタイル、V_mid は C がその中点を横切る電圧、
+    ヒステリシスは V_mid の順・逆差。真のフラットバンド電圧には基板ドーピングが
+    必要なため、ここでは遷移電圧として報告する。
+    """
+    summary = {}
+    for f in FREQ_LIST:
+        fwd = _usable_points(results[f]["forward"])
+        rev = _usable_points(results[f]["reverse"])
+        all_c = [p[1] for p in fwd + rev]
+        if len(all_c) < 10:
+            summary[f] = None
+            continue
+        c_acc = percentile(all_c, 95)
+        c_min = percentile(all_c, 5)
+        c_mid = (c_acc + c_min) / 2
+        v_mid_fwd = _crossing_voltage(fwd, c_mid)
+        v_mid_rev = _crossing_voltage(rev, c_mid)
+        hysteresis = (
+            v_mid_rev - v_mid_fwd
+            if math.isfinite(v_mid_fwd) and math.isfinite(v_mid_rev)
+            else float("nan")
+        )
+        summary[f] = {
+            "c_acc": c_acc,
+            "c_min": c_min,
+            "ratio": c_acc / c_min if c_min > 0 else float("nan"),
+            "v_mid_fwd": v_mid_fwd,
+            "v_mid_rev": v_mid_rev,
+            "hysteresis": hysteresis,
+            "v_slope_fwd": _max_slope_voltage(fwd),
+            "v_slope_rev": _max_slope_voltage(rev),
+        }
+    return summary
+
+
+def format_analysis_lines(summary):
+    lines = [
+        "Analysis summary (per frequency):",
+        "  C_acc/C_min: 95th/5th percentile of usable Cp (|D| <= {:g}).".format(
+            D_WARN_THRESHOLD),
+        "  V_mid: voltage where C crosses (C_acc + C_min) / 2.",
+        "  Hysteresis = V_mid(reverse) - V_mid(forward).",
+        "  V_slope: voltage of max |dC/dV| (transition steepness point).",
+        "  Note: true flatband voltage needs substrate doping;",
+        "  V_mid / V_slope are transition-voltage proxies.",
+        "",
+    ]
+    for f in FREQ_LIST:
+        a = summary.get(f)
+        if not a:
+            lines.append("  {:>7.0f} Hz : not enough usable points".format(f))
+            continue
+        lines.append(
+            "  {:>7.0f} Hz : C_acc={:.3e} F, C_min={:.3e} F, ratio={:.2f}".format(
+                f, a["c_acc"], a["c_min"], a["ratio"]))
+        lines.append(
+            "             V_mid fwd={:+.3f} V, rev={:+.3f} V, "
+            "hysteresis={:+.3f} V".format(
+                a["v_mid_fwd"], a["v_mid_rev"], a["hysteresis"]))
+        lines.append(
+            "             V_slope fwd={:+.3f} V, rev={:+.3f} V".format(
+                a["v_slope_fwd"], a["v_slope_rev"]))
+    return lines
+
+
 def collect_d_warnings(results):
     """|D| > 閾値 の点の集計。警告文の材料になる dict のリスト。"""
     warnings = []
@@ -798,7 +904,7 @@ def _plot_all_sweeps(png_path, settings, results, value_index, ylabel, title):
 
 
 def write_pdf(pdf_path, settings, results, time_tag, idn, aborted,
-              d_warnings, png_cv, png_gv, thickness):
+              d_warnings, png_cv, png_gv, thickness, analysis=None):
     _fwd, _rev, step = _sweep_voltages(settings["Vstart"], settings["Vend"])
     area_m2 = (
         area_to_m2(settings["area_val"], settings["area_unit"])
@@ -880,6 +986,8 @@ def write_pdf(pdf_path, settings, results, time_tag, idn, aborted,
                         int(f), t_nm, c_est, n_used, n_excluded
                     )
                 )
+        if analysis:
+            lines += ["", ""] + format_analysis_lines(analysis)
         plt.text(0.02, 0.98, "\n".join(_wrap_pdf_lines(lines)), va="top", fontsize=10,
                  family="monospace")
         pdf.savefig()
@@ -993,8 +1101,12 @@ def run_measurement(settings, log_callback=None, progress_callback=None,
             else None
         )
         thickness = estimate_oxide_thickness(results, area_m2, settings["eps_r"])
+        analysis = analyze_cv(results)
+        for line in format_analysis_lines(analysis):
+            if line.strip():
+                logger.info(line)
         write_pdf(pdf_report, settings, results, time_tag, idn, aborted,
-                  d_warnings, png_cv, png_gv, thickness)
+                  d_warnings, png_cv, png_gv, thickness, analysis)
         logger.info("PDF report saved: {}".format(pdf_report))
         logger.info("すべて完了しました。")
         return {
@@ -1006,6 +1118,7 @@ def run_measurement(settings, log_callback=None, progress_callback=None,
             "log_file": log_file,
             "results": results,
             "d_warnings": d_warnings,
+            "analysis": analysis,
             "aborted": aborted,
             "idn": idn,
         }
