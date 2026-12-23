@@ -1,4 +1,4 @@
-"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.5.5)
+"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.5.6)
 
 Keysight E4980B を LAN (socket 5025) 経由で制御し、C-V / G-V を自動測定する。
 - 周波数: 1MHz, 100kHz, 10kHz, 1kHz。各周波数で順方向・逆方向の計8スイープ。
@@ -42,7 +42,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 
-__version__ = "0.5.5"
+__version__ = "0.5.6"
 CONFIG_SCHEMA_VERSION = 1
 
 N_POINTS = 201
@@ -164,6 +164,10 @@ def build_updater_script(pid, new_exe, current_exe):
     return (
         "@echo off\r\n"
         "chcp 65001 >nul\r\n"
+        "set _MEIPASS2=\r\n"
+        "set _PYI_ARCHIVE_FILE=\r\n"
+        "set _PYI_APPLICATION_HOME_DIR=\r\n"
+        "set _PYI_PARENT_PROCESS_LEVEL=\r\n"
         'echo updater start %DATE% %TIME% >> "{log}"\r\n'
         "set /a tries=0\r\n"
         ":wait\r\n"
@@ -1403,10 +1407,13 @@ class App:
         self._append_log("更新を適用して再起動します。")
         self._save_config_quiet()
         try:
+            env = {k: v for k, v in os.environ.items()
+                   if not k.startswith(("_MEIPASS", "_PYI"))}
             subprocess.Popen(
                 ["cmd", "/c", script_path],
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 close_fds=True,
+                env=env,
             )
         except OSError as exc:
             self._append_log("更新スクリプトの起動に失敗しました: {}".format(exc))
