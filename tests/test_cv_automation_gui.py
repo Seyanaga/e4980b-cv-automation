@@ -215,7 +215,7 @@ class TestWrapPdfLines(unittest.TestCase):
             "short",
         ]
         wrapped = app._wrap_pdf_lines(lines)
-        self.assertTrue(all(len(line) <= 92 for line in wrapped))
+        self.assertTrue(all(len(line) <= 80 for line in wrapped))
         self.assertIn("short", wrapped)
         self.assertGreater(len(wrapped), 2)
 
