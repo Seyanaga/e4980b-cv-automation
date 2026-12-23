@@ -1,4 +1,4 @@
-"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.4.0)
+"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.5.0)
 
 Keysight E4980B を LAN (socket 5025) 経由で制御し、C-V / G-V を自動測定する。
 - 周波数: 1MHz, 100kHz, 10kHz, 1kHz。各周波数で順方向・逆方向の計8スイープ。
@@ -42,7 +42,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 CONFIG_SCHEMA_VERSION = 1
 
 N_POINTS = 201
@@ -64,6 +64,7 @@ DEFAULT_CONFIG = {
     "eps_r": 3.9,
     "mock_mode": False,
     "output_base_dir": "",  # 空 = カレントフォルダ
+    "ellip_thickness_nm": None,  # エリプソ膜厚 (空欄 = eps_r 推定なし)
     "check_updates": True,  # 起動時に GitHub Release の更新を確認する
 }
 
@@ -267,6 +268,7 @@ def config_from_settings(settings):
         "eps_r": settings["eps_r"],
         "mock_mode": settings["mock_mode"],
         "output_base_dir": settings.get("output_base_dir", ""),
+        "ellip_thickness_nm": settings.get("ellip_thickness_nm"),
         "check_updates": settings.get("check_updates", True),
     }
 
@@ -336,6 +338,16 @@ def parse_settings(raw, mock_mode=False, output_base_dir=""):
     if eps_r <= 0:
         raise ValueError("Oxide εr は正の値で入力してください。")
 
+    ellip_text = str(raw.get("ellip_thickness_nm", "")).strip()
+    ellip_thickness_nm = None
+    if ellip_text:
+        try:
+            ellip_thickness_nm = float(ellip_text)
+        except ValueError:
+            raise ValueError("Ellipsometry t を数値で入力してください (空欄可)。")
+        if ellip_thickness_nm <= 0:
+            raise ValueError("Ellipsometry t は正の値で入力してください。")
+
     return {
         "ip": ip,
         "port": port,
@@ -346,6 +358,7 @@ def parse_settings(raw, mock_mode=False, output_base_dir=""):
         "area_unit": str(raw.get("area_unit", "")).strip().lower() or "cm2",
         "vac": vac,
         "eps_r": eps_r,
+        "ellip_thickness_nm": ellip_thickness_nm,
         "mock_mode": bool(mock_mode),
         "output_base_dir": str(output_base_dir or "").strip(),
     }
@@ -570,7 +583,19 @@ def analyze_cv(results):
     return summary
 
 
-def format_analysis_lines(summary):
+def estimate_eps_r_from_ellipsometry(analysis, area_m2, thickness_nm):
+    """エリプソ膜厚と C_acc から周波数ごとの eps_r 推定。{freq: eps_r}。"""
+    estimates = {}
+    if not area_m2 or not thickness_nm:
+        return estimates
+    for f in FREQ_LIST:
+        a = analysis.get(f)
+        if a and math.isfinite(a["c_acc"]):
+            estimates[f] = a["c_acc"] * thickness_nm * 1e-9 / (EPS0 * area_m2)
+    return estimates
+
+
+def format_analysis_lines(summary, eps_estimates=None, ellip_thickness_nm=None):
     lines = [
         "Analysis summary (per frequency):",
         "  C_acc/C_min: 95th/5th percentile of usable Cp (|D| <= {:g}).".format(
@@ -597,6 +622,10 @@ def format_analysis_lines(summary):
         lines.append(
             "             V_slope fwd={:+.3f} V, rev={:+.3f} V".format(
                 a["v_slope_fwd"], a["v_slope_rev"]))
+        if eps_estimates and f in eps_estimates:
+            lines.append(
+                "             eps_r from ellipsometry t={:g} nm: {:.2f}".format(
+                    ellip_thickness_nm, eps_estimates[f]))
     return lines
 
 
@@ -904,7 +933,8 @@ def _plot_all_sweeps(png_path, settings, results, value_index, ylabel, title):
 
 
 def write_pdf(pdf_path, settings, results, time_tag, idn, aborted,
-              d_warnings, png_cv, png_gv, thickness, analysis=None):
+              d_warnings, png_cv, png_gv, thickness, analysis=None,
+              eps_estimates=None):
     _fwd, _rev, step = _sweep_voltages(settings["Vstart"], settings["Vend"])
     area_m2 = (
         area_to_m2(settings["area_val"], settings["area_unit"])
@@ -987,7 +1017,8 @@ def write_pdf(pdf_path, settings, results, time_tag, idn, aborted,
                     )
                 )
         if analysis:
-            lines += ["", ""] + format_analysis_lines(analysis)
+            lines += ["", ""] + format_analysis_lines(
+                analysis, eps_estimates, settings.get("ellip_thickness_nm"))
         plt.text(0.02, 0.98, "\n".join(_wrap_pdf_lines(lines)), va="top", fontsize=10,
                  family="monospace")
         pdf.savefig()
@@ -1102,11 +1133,14 @@ def run_measurement(settings, log_callback=None, progress_callback=None,
         )
         thickness = estimate_oxide_thickness(results, area_m2, settings["eps_r"])
         analysis = analyze_cv(results)
-        for line in format_analysis_lines(analysis):
+        eps_estimates = estimate_eps_r_from_ellipsometry(
+            analysis, area_m2, settings.get("ellip_thickness_nm"))
+        for line in format_analysis_lines(
+                analysis, eps_estimates, settings.get("ellip_thickness_nm")):
             if line.strip():
                 logger.info(line)
         write_pdf(pdf_report, settings, results, time_tag, idn, aborted,
-                  d_warnings, png_cv, png_gv, thickness, analysis)
+                  d_warnings, png_cv, png_gv, thickness, analysis, eps_estimates)
         logger.info("PDF report saved: {}".format(pdf_report))
         logger.info("すべて完了しました。")
         return {
@@ -1119,6 +1153,7 @@ def run_measurement(settings, log_callback=None, progress_callback=None,
             "results": results,
             "d_warnings": d_warnings,
             "analysis": analysis,
+            "eps_estimates": eps_estimates,
             "aborted": aborted,
             "idn": idn,
         }
@@ -1150,6 +1185,7 @@ class App:
         ("Area unit", "area_unit"),
         ("AC amplitude [Vrms]", "vac"),
         ("Oxide εr", "eps_r"),
+        ("Ellipsometry t [nm]", "ellip_thickness_nm"),
     ]
 
     def __init__(self, root, config, config_path, config_note=None):
