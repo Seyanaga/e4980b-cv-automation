@@ -1,4 +1,4 @@
-"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.1.1)
+"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.1.2)
 
 Keysight E4980B を LAN (socket 5025) 経由で制御し、C-V / G-V を自動測定する。
 - 周波数: 1MHz, 100kHz, 10kHz, 1kHz。各周波数で順方向・逆方向の計8スイープ。
@@ -39,7 +39,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 CONFIG_SCHEMA_VERSION = 1
 
 N_POINTS = 201
@@ -781,7 +781,7 @@ def write_pdf(pdf_path, settings, results, time_tag, idn, aborted,
         plt.close()
 
 
-def _wrap_pdf_lines(lines, width=92):
+def _wrap_pdf_lines(lines, width=80):
     """PDF テキストページ用に長い行を折り返す (右端で見切れるのを防ぐ)。"""
     wrapped = []
     for line in lines:
