@@ -146,7 +146,7 @@ class MockRunTest(unittest.TestCase):
             )
             self.assertFalse(result["aborted"])
             self.assertTrue(os.path.basename(result["out_dir"]).startswith(
-                "cvgv_report_HfO2_Si_test_01_"))
+                "cvgv_report_MOCK_HfO2_Si_test_01_"))
             for key in ("csv_file", "png_cv", "png_gv", "pdf_report", "log_file"):
                 self.assertTrue(os.path.isfile(result[key]), key)
                 self.assertGreater(os.path.getsize(result[key]), 0, key)
