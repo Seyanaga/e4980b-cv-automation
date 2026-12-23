@@ -1,4 +1,4 @@
-"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.1.2)
+"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.2.0)
 
 Keysight E4980B を LAN (socket 5025) 経由で制御し、C-V / G-V を自動測定する。
 - 周波数: 1MHz, 100kHz, 10kHz, 1kHz。各周波数で順方向・逆方向の計8スイープ。
@@ -24,6 +24,8 @@ import sys
 import textwrap
 import threading
 import time
+import urllib.request
+import webbrowser
 from datetime import datetime
 
 try:
@@ -39,7 +41,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 
-__version__ = "0.1.2"
+__version__ = "0.2.0"
 CONFIG_SCHEMA_VERSION = 1
 
 N_POINTS = 201
@@ -61,7 +63,55 @@ DEFAULT_CONFIG = {
     "eps_r": 3.9,
     "mock_mode": False,
     "output_base_dir": "",  # 空 = カレントフォルダ
+    "check_updates": True,  # 起動時に GitHub Release の更新を確認する
 }
+
+
+# ----------------------------------------------------------------------
+# 更新チェック (GitHub Release)
+# ----------------------------------------------------------------------
+GITHUB_REPO = "Seyanaga/e4980b-cv-automation"
+LATEST_RELEASE_API = (
+    "https://api.github.com/repos/{}/releases/latest".format(GITHUB_REPO)
+)
+
+
+def parse_version(tag):
+    """'v0.2.0' / '0.2.0' を (0, 2, 0) に。解釈できなければ None。"""
+    text = str(tag).strip().lstrip("vV")
+    parts = text.split(".")
+    try:
+        nums = tuple(int(part) for part in parts)
+    except ValueError:
+        return None
+    return nums + (0,) * (3 - len(nums)) if len(nums) < 3 else nums
+
+
+def is_newer_version(latest_tag, current=__version__):
+    latest = parse_version(latest_tag)
+    mine = parse_version(current)
+    return latest is not None and mine is not None and latest > mine
+
+
+def fetch_latest_release(timeout=5):
+    """最新 Release の {"tag", "url"} を返す。失敗したら None (黙って諦める)。"""
+    request = urllib.request.Request(
+        LATEST_RELEASE_API,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "E4980B_CV_Automation/{}".format(__version__),
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            data = json.load(response)
+    except Exception:
+        return None
+    tag = data.get("tag_name")
+    url = data.get("html_url")
+    if not tag or not url:
+        return None
+    return {"tag": tag, "url": url}
 
 
 class MeasurementError(Exception):
@@ -163,6 +213,7 @@ def config_from_settings(settings):
         "eps_r": settings["eps_r"],
         "mock_mode": settings["mock_mode"],
         "output_base_dir": settings.get("output_base_dir", ""),
+        "check_updates": settings.get("check_updates", True),
     }
 
 
@@ -1052,6 +1103,27 @@ class App:
         self._append_log("config: {}".format(self.config_path))
         root.protocol("WM_DELETE_WINDOW", self._on_close)
         root.after(100, self._poll_queue)
+        self.check_updates = config.get("check_updates", True)
+        if self.check_updates:
+            threading.Thread(target=self._check_updates, daemon=True).start()
+
+    def _check_updates(self):
+        latest = fetch_latest_release()
+        if latest and is_newer_version(latest["tag"]):
+            self.queue.put(("update", latest))
+
+    def _on_update_available(self, latest):
+        self._append_log(
+            "新しいバージョン {} が公開されています: {}".format(
+                latest["tag"], latest["url"]))
+        if messagebox.askyesno(
+            "更新があります",
+            "新しいバージョン {} が公開されています "
+            "(現在 v{})。\nダウンロードページを開きますか?".format(
+                latest["tag"], __version__),
+            parent=self.root,
+        ):
+            webbrowser.open(latest["url"])
 
     # ---- config ----
     def _raw_fields(self):
@@ -1069,6 +1141,7 @@ class App:
         try:
             settings = parse_settings(
                 self._raw_fields(), self.mock_var.get(), self.output_var.get())
+            settings["check_updates"] = self.check_updates
         except ValueError:
             return  # 入力途中の不正値は保存せず、最後の正常値を残す
         try:
@@ -1120,6 +1193,7 @@ class App:
         try:
             settings = parse_settings(
                 self._raw_fields(), self.mock_var.get(), self.output_var.get())
+            settings["check_updates"] = self.check_updates
         except ValueError as exc:
             messagebox.showerror("入力エラー", str(exc), parent=self.root)
             return
@@ -1178,6 +1252,8 @@ class App:
                     self._on_done(item[1])
                 elif kind == "error":
                     self._on_error(item[1])
+                elif kind == "update":
+                    self._on_update_available(item[1])
         except queue.Empty:
             pass
         self.root.after(100, self._poll_queue)
