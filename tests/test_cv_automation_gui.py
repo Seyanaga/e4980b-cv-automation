@@ -242,5 +242,22 @@ class TestSelfUpdate(unittest.TestCase):
         self.assertIn(r'start "" "C:\lab\app.exe"', script)
 
 
+class TestAnalyzeCv(unittest.TestCase):
+    def test_hysteresis_and_midpoint(self):
+        import math as _math
+        results = {f: {"forward": [], "reverse": []} for f in app.FREQ_LIST}
+        for i in range(201):
+            v = -3.0 + 6.0 * i / 200
+            c_fwd = 1e-10 + 9e-10 / (1 + _math.exp(-(v - 0.5) * 4))
+            c_rev = 1e-10 + 9e-10 / (1 + _math.exp(-(v - 0.8) * 4))
+            results[1e5]["forward"].append((v, c_fwd, 0.01, 0.0))
+            results[1e5]["reverse"].append((v, c_rev, 0.01, 0.0))
+        a = app.analyze_cv(results)[1e5]
+        self.assertAlmostEqual(a["v_mid_fwd"], 0.5, delta=0.05)
+        self.assertAlmostEqual(a["v_mid_rev"], 0.8, delta=0.05)
+        self.assertAlmostEqual(a["hysteresis"], 0.3, delta=0.05)
+        self.assertGreater(a["ratio"], 5)
+
+
 if __name__ == "__main__":
     unittest.main()
