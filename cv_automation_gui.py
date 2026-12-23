@@ -1,4 +1,4 @@
-"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.5.3)
+"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.5.4)
 
 Keysight E4980B を LAN (socket 5025) 経由で制御し、C-V / G-V を自動測定する。
 - 周波数: 1MHz, 100kHz, 10kHz, 1kHz。各周波数で順方向・逆方向の計8スイープ。
@@ -42,7 +42,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 
-__version__ = "0.5.3"
+__version__ = "0.5.4"
 CONFIG_SCHEMA_VERSION = 1
 
 N_POINTS = 201
@@ -183,6 +183,7 @@ def build_updater_script(pid, new_exe, current_exe):
         "timeout /t 1 /nobreak >nul\r\n"
         "goto move\r\n"
         ":launch\r\n"
+        "timeout /t 3 /nobreak >nul\r\n"
         'echo launching >> "{log}"\r\n'
         'start "" "{current}"\r\n'
         'del "%~f0"\r\n'
@@ -1413,9 +1414,10 @@ class App:
                 "ダウンロード済みの .exe.new を手動で置き換えてください。".format(exc),
                 parent=self.root)
             return
-        # ウィンドウ破棄だけではプロセスが残ることがあるため強制終了する
-        # (config は保存済み、測定中は更新ダイアログを出さない想定)
-        os._exit(0)
+        # 通常終了で PyInstaller の一時フォルダ掃除を済ませる。
+        # 残ってしまった場合の保険として少し待ってから強制終了する。
+        self.root.after(3000, lambda: os._exit(0))
+        self.root.destroy()
 
     # ---- config ----
     def _raw_fields(self):
