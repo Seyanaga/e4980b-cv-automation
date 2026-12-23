@@ -1,4 +1,4 @@
-"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.2.1)
+"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.3.0)
 
 Keysight E4980B を LAN (socket 5025) 経由で制御し、C-V / G-V を自動測定する。
 - 周波数: 1MHz, 100kHz, 10kHz, 1kHz。各周波数で順方向・逆方向の計8スイープ。
@@ -13,6 +13,7 @@ Keysight E4980B を LAN (socket 5025) 経由で制御し、C-V / G-V を自動�
 """
 
 import csv
+import hashlib
 import json
 import math
 import os
@@ -41,7 +42,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 CONFIG_SCHEMA_VERSION = 1
 
 N_POINTS = 201
@@ -111,7 +112,60 @@ def fetch_latest_release(timeout=5):
     url = data.get("html_url")
     if not tag or not url:
         return None
-    return {"tag": tag, "url": url}
+    asset = None
+    for item in data.get("assets", []):
+        if item.get("name") == "E4980B_CV_Automation.exe":
+            asset = {
+                "download_url": item.get("browser_download_url"),
+                "size": item.get("size"),
+                "digest": item.get("digest"),  # "sha256:..." (あれば)
+            }
+            break
+    return {"tag": tag, "url": url, "asset": asset}
+
+
+def download_update(asset, dest_path, timeout=60):
+    """新しい exe を dest_path にダウンロードし、サイズと sha256 を検証する。"""
+    request = urllib.request.Request(
+        asset["download_url"],
+        headers={"User-Agent": "E4980B_CV_Automation/{}".format(__version__)},
+    )
+    sha = hashlib.sha256()
+    total = 0
+    with urllib.request.urlopen(request, timeout=timeout) as response, \
+            open(dest_path, "wb") as fh:
+        while True:
+            chunk = response.read(1024 * 256)
+            if not chunk:
+                break
+            fh.write(chunk)
+            sha.update(chunk)
+            total += len(chunk)
+    if asset.get("size") and total != asset["size"]:
+        os.remove(dest_path)
+        raise IOError(
+            "ダウンロードサイズ不一致: {} != {}".format(total, asset["size"]))
+    digest = asset.get("digest") or ""
+    if digest.startswith("sha256:") and sha.hexdigest() != digest[7:]:
+        os.remove(dest_path)
+        raise IOError("sha256 が一致しません。更新を中止しました。")
+    return dest_path
+
+
+def build_updater_script(pid, new_exe, current_exe):
+    """本体終了を待って exe を差し替え、再起動するバッチの内容。"""
+    return (
+        "@echo off\r\n"
+        ":wait\r\n"
+        'tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul\r\n'
+        "if not errorlevel 1 (\r\n"
+        "  timeout /t 1 /nobreak >nul\r\n"
+        "  goto wait\r\n"
+        ")\r\n"
+        'move /y "{new}" "{current}" >nul\r\n'
+        'start "" "{current}"\r\n'
+        'del "%~f0"\r\n'
+    ).format(pid=pid, new=new_exe, current=current_exe)
 
 
 class MeasurementError(Exception):
@@ -1113,7 +1167,20 @@ class App:
         self._append_log(
             "新しいバージョン {} が公開されています: {}".format(
                 latest["tag"], latest["url"]))
-        if messagebox.askyesno(
+        asset = latest.get("asset")
+        if getattr(sys, "frozen", False) and asset:
+            if messagebox.askyesno(
+                "更新があります",
+                "新しいバージョン {} が公開されています (現在 v{})。\n"
+                "今すぐダウンロードして再起動しますか?".format(
+                    latest["tag"], __version__),
+                parent=self.root,
+            ):
+                self.status_var.set("更新をダウンロード中…")
+                threading.Thread(
+                    target=self._download_and_apply_update,
+                    args=(latest,), daemon=True).start()
+        elif messagebox.askyesno(
             "更新があります",
             "新しいバージョン {} が公開されています "
             "(現在 v{})。\nダウンロードページを開きますか?".format(
@@ -1121,6 +1188,30 @@ class App:
             parent=self.root,
         ):
             webbrowser.open(latest["url"])
+
+    def _download_and_apply_update(self, latest):
+        current_exe = os.path.abspath(sys.executable)
+        new_exe = current_exe + ".new"
+        try:
+            download_update(latest["asset"], new_exe)
+        except Exception as exc:
+            self.queue.put(("log", "更新のダウンロードに失敗しました: {}".format(exc)))
+            self.queue.put(("update_failed", str(exc)))
+            return
+        script_path = os.path.join(
+            os.path.dirname(current_exe), "update_e4980b.bat")
+        with open(script_path, "w", encoding="ascii", newline="") as fh:
+            fh.write(build_updater_script(os.getpid(), new_exe, current_exe))
+        self.queue.put(("update_ready", script_path))
+
+    def _apply_update(self, script_path):
+        self._append_log("更新を適用して再起動します。")
+        self._save_config_quiet()
+        subprocess.Popen(
+            ["cmd", "/c", script_path],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        self.root.destroy()
 
     # ---- config ----
     def _raw_fields(self):
@@ -1243,6 +1334,12 @@ class App:
                     self._on_error(item[1])
                 elif kind == "update":
                     self._on_update_available(item[1])
+                elif kind == "update_ready":
+                    self._apply_update(item[1])
+                elif kind == "update_failed":
+                    self.status_var.set("更新に失敗しました。ログを確認してください。")
+                    messagebox.showerror(
+                        "更新に失敗しました", item[1], parent=self.root)
         except queue.Empty:
             pass
         self.root.after(100, self._poll_queue)
