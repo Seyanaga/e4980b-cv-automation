@@ -1,4 +1,4 @@
-"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.2.0)
+"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.2.1)
 
 Keysight E4980B を LAN (socket 5025) 経由で制御し、C-V / G-V を自動測定する。
 - 周波数: 1MHz, 100kHz, 10kHz, 1kHz。各周波数で順方向・逆方向の計8スイープ。
@@ -41,7 +41,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 CONFIG_SCHEMA_VERSION = 1
 
 N_POINTS = 201
@@ -995,7 +995,6 @@ class App:
         self.close_after_done = False
         self.last_out_dir = None
         self.last_pdf = None
-        self._save_job = None
         self._loading = True
 
         root.title("E4980B 自動 C-V/G-V 測定 v{}".format(__version__))
@@ -1094,8 +1093,6 @@ class App:
         scrollbar.grid(row=16, column=3, sticky="ns")
         self.log_text.configure(yscrollcommand=scrollbar.set)
 
-        for var in list(self.vars.values()) + [self.mock_var, self.output_var]:
-            var.trace_add("write", self._schedule_config_save)
         self._loading = False
 
         if config_note:
@@ -1129,15 +1126,8 @@ class App:
     def _raw_fields(self):
         return {key: var.get() for key, var in self.vars.items()}
 
-    def _schedule_config_save(self, *_args):
-        if self._loading:
-            return
-        if self._save_job is not None:
-            self.root.after_cancel(self._save_job)
-        self._save_job = self.root.after(600, self._save_config_quiet)
-
     def _save_config_quiet(self):
-        self._save_job = None
+        # 保存タイミングは測定開始時とウィンドウを閉じる時だけ
         try:
             settings = parse_settings(
                 self._raw_fields(), self.mock_var.get(), self.output_var.get())
@@ -1157,7 +1147,6 @@ class App:
         )
         if chosen:
             self.output_var.set(chosen)
-            self._save_config_quiet()
 
     def _open(self, path):
         if not path:
