@@ -1,4 +1,4 @@
-"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.7.0)
+"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.7.1)
 
 Keysight E4980B を LAN (socket 5025) 経由で制御し、C-V / G-V を自動測定する。
 - 周波数: 1MHz, 100kHz, 10kHz, 1kHz。各周波数で順方向・逆方向の計8スイープ。
@@ -42,7 +42,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 
-__version__ = "0.7.0"
+__version__ = "0.7.1"
 CONFIG_SCHEMA_VERSION = 1
 
 N_POINTS = 201
@@ -1461,8 +1461,18 @@ def play_completion_sound():
     """測定完了のビープ音 (Windows のみ、失敗しても無視)。"""
     try:
         import winsound
-        for freq in (880, 1175, 1568):
-            winsound.Beep(freq, 180)
+        now = datetime.now()
+        if now.month == 12 and 20 <= now.day <= 25:
+            # ジングルベル (E E E / E E E / E G C D E)
+            melody = [(659, 200), (659, 200), (659, 400),
+                      (659, 200), (659, 200), (659, 400),
+                      (659, 200), (784, 200), (523, 300), (587, 100),
+                      (659, 600)]
+            for freq, dur in melody:
+                winsound.Beep(freq, dur)
+        else:
+            for freq in (880, 1175, 1568):
+                winsound.Beep(freq, 180)
     except Exception:
         pass
 
