@@ -1,4 +1,4 @@
-"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.5.6)
+"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.6.0)
 
 Keysight E4980B を LAN (socket 5025) 経由で制御し、C-V / G-V を自動測定する。
 - 周波数: 1MHz, 100kHz, 10kHz, 1kHz。各周波数で順方向・逆方向の計8スイープ。
@@ -42,7 +42,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 
-__version__ = "0.5.6"
+__version__ = "0.6.0"
 CONFIG_SCHEMA_VERSION = 1
 
 N_POINTS = 201
@@ -67,6 +67,12 @@ DEFAULT_CONFIG = {
     "ellip_thickness_nm": None,  # エリプソ膜厚 (空欄 = eps_r 推定なし)
     "check_updates": True,  # 起動時に GitHub Release の更新を確認する
     "play_sound": True,  # 測定完了時にビープ音を鳴らす
+    "mode": "cv",  # cv = E4980B C-V, iv = Keithley 2450 I-V
+    "iv_vstart": -3.0,
+    "iv_vend": 3.0,
+    "iv_points": 61,
+    "iv_compliance_ma": 1.0,
+    "iv_hold_s": 0.1,
 }
 
 
@@ -296,6 +302,12 @@ def config_from_settings(settings):
         "ellip_thickness_nm": settings.get("ellip_thickness_nm"),
         "check_updates": settings.get("check_updates", True),
         "play_sound": settings.get("play_sound", True),
+        "mode": settings.get("mode", "cv"),
+        "iv_vstart": settings.get("iv_vstart", -3.0),
+        "iv_vend": settings.get("iv_vend", 3.0),
+        "iv_points": settings.get("iv_points", 61),
+        "iv_compliance_ma": settings.get("iv_compliance_ma", 1.0),
+        "iv_hold_s": settings.get("iv_hold_s", 0.1),
     }
 
 
@@ -374,7 +386,38 @@ def parse_settings(raw, mock_mode=False, output_base_dir=""):
         if ellip_thickness_nm <= 0:
             raise ValueError("Ellipsometry t は正の値で入力してください。")
 
+    mode = str(raw.get("mode", "cv")).strip().lower() or "cv"
+    if mode not in ("cv", "iv"):
+        raise ValueError("Mode は cv か iv を選んでください。")
+    def _opt_float(key, label, default):
+        text = str(raw.get(key, "")).strip()
+        if not text:
+            return default
+        try:
+            return float(text)
+        except ValueError:
+            raise ValueError("{} を数値で入力してください: {!r}".format(label, text))
+    iv_vstart = _opt_float("iv_vstart", "I-V Vstart", -3.0)
+    iv_vend = _opt_float("iv_vend", "I-V Vend", 3.0)
+    if iv_vstart == iv_vend:
+        raise ValueError("I-V の Vstart と Vend が同じ値です。")
+    iv_points = int(_opt_float("iv_points", "I-V points", 61))
+    if not 2 <= iv_points <= 1001:
+        raise ValueError("I-V points は 2〜1001 で入力してください。")
+    iv_compliance_ma = _opt_float("iv_compliance_ma", "Compliance", 1.0)
+    if iv_compliance_ma <= 0:
+        raise ValueError("Compliance は正の値で入力してください。")
+    iv_hold_s = _opt_float("iv_hold_s", "Hold time", 0.1)
+    if iv_hold_s < 0:
+        raise ValueError("Hold time は 0 以上で入力してください。")
+
     return {
+        "mode": mode,
+        "iv_vstart": iv_vstart,
+        "iv_vend": iv_vend,
+        "iv_points": iv_points,
+        "iv_compliance_ma": iv_compliance_ma,
+        "iv_hold_s": iv_hold_s,
         "ip": ip,
         "port": port,
         "device_name": str(raw.get("device_name", "")).strip() or "unknown_device",
@@ -1071,6 +1114,215 @@ def _wrap_pdf_lines(lines, width=80):
     return wrapped
 
 
+# ----------------------------------------------------------------------
+# I-V (リーク電流) 測定: Keithley 2450 SMU (USB / VISA)
+# ----------------------------------------------------------------------
+def mock_iv_current(v):
+    """モック用リーク電流: 電圧とともに指数関数的に増える擬似データ。"""
+    return math.copysign(1e-10 * (math.exp(abs(v) / 0.7) - 1.0), v) if v else 0.0
+
+
+def _iv_voltages(settings):
+    n = int(settings.get("iv_points", 61))
+    a = float(settings.get("iv_vstart", -3.0))
+    b = float(settings.get("iv_vend", 3.0))
+    if n == 1:
+        return [a]
+    return [a + (b - a) * i / (n - 1) for i in range(n)]
+
+
+def _run_iv_instrument(settings, voltages, rows, logger, progress, abort_event):
+    """Keithley 2450 で I-V を測る。rows に (V, I) を追加。戻り値 (idn, aborted)。"""
+    try:
+        import pyvisa
+    except ImportError as exc:
+        raise MeasurementError(
+            "pyvisa がありません。NI-VISA と pyvisa を確認してください。") from exc
+    rm = None
+    last_exc = None
+    for backend in ("", "@py"):
+        try:
+            rm = pyvisa.ResourceManager(backend) if backend else pyvisa.ResourceManager()
+            resources = rm.list_resources()
+            break
+        except Exception as exc:  # NI-VISA が無い環境では @py を試す
+            last_exc = exc
+            rm = None
+    if rm is None:
+        raise MeasurementError("VISA が使えません: {}".format(last_exc))
+    usb = [r for r in resources if r.upper().startswith("USB")]
+    if not usb:
+        raise MeasurementError(
+            "USB の VISA 機器が見つかりません: {}".format(list(resources)))
+    resource = next((r for r in usb if "2450" in r), usb[0])
+    logger.info("SMU resource: {}".format(resource))
+    inst = rm.open_resource(resource)
+    inst.timeout = 10000
+    aborted = False
+    compliance_a = float(settings.get("iv_compliance_ma", 1.0)) * 1e-3
+    try:
+        idn = inst.query("*IDN?").strip()
+        logger.info("SMU IDN: {}".format(idn))
+        inst.write(":SOUR:FUNC VOLT")
+        inst.write(':SENS:FUNC "CURR"')
+        inst.write(":SENS:CURR:RANG:AUTO ON")
+        # 電流上限 (コンプライアンス): 試料を壊さないための保護
+        for cmd in (":SENS:CURR:PROT {}".format(compliance_a),
+                    ":SOUR:VOLT:ILIM {}".format(compliance_a)):
+            try:
+                inst.write(cmd)
+            except Exception:
+                pass
+        inst.write(":SOUR:VOLT 0")
+        inst.write(":OUTP ON")
+        hold = float(settings.get("iv_hold_s", 0.1))
+        for idx, v in enumerate(voltages):
+            if abort_event is not None and abort_event.is_set():
+                aborted = True
+                break
+            inst.write(":SOUR:VOLT {}".format(v))
+            if hold > 0:
+                time.sleep(hold)
+            reply = inst.query(":READ?").strip()
+            current = float(reply.split(",")[0])
+            rows.append((v, current))
+            if progress:
+                progress(int((idx + 1) * 100 / len(voltages)))
+        return idn, aborted
+    finally:
+        # 安全のため必ず電圧 0・出力 OFF にしてから閉じる
+        for cmd in (":SOUR:VOLT 0", ":OUTP OFF"):
+            try:
+                inst.write(cmd)
+            except Exception:
+                pass
+        try:
+            inst.close()
+        except Exception:
+            pass
+        try:
+            rm.close()
+        except Exception:
+            pass
+
+
+def run_iv_measurement(settings, log_callback=None, progress_callback=None,
+                       abort_event=None):
+    """Keithley 2450 でリーク電流 I-V を測り CSV/PNG/PDF/ログを出す。"""
+    safe_device = sanitize_device_name(settings["device_name"])
+    if settings.get("mock_mode"):
+        safe_device = "MOCK_" + safe_device
+    base_dir = settings.get("output_base_dir") or os.getcwd()
+    os.makedirs(base_dir, exist_ok=True)
+    time_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
+    out_dir = _unique_out_dir(base_dir, safe_device, time_tag)
+    os.makedirs(out_dir, exist_ok=True)
+    csv_file = os.path.join(out_dir, "{}_iv_{}.csv".format(safe_device, time_tag))
+    png_iv = os.path.join(out_dir, "{}_IV_{}.png".format(safe_device, time_tag))
+    pdf_report = os.path.join(out_dir, "{}_iv_report_{}.pdf".format(safe_device, time_tag))
+    log_file = os.path.join(out_dir, "{}_iv_log_{}.log".format(safe_device, time_tag))
+    logger = RunLogger(log_file, callback=log_callback)
+    voltages = _iv_voltages(settings)
+    rows = []
+    idn = ""
+    aborted = False
+    try:
+        logger.info("Keithley 2450 I-V 測定 v{} 開始".format(__version__))
+        logger.info(
+            "設定: device={!r} Vstart={} Vend={} points={} compliance={}mA "
+            "hold={}s mock={}".format(
+                settings["device_name"], settings.get("iv_vstart"),
+                settings.get("iv_vend"), len(voltages),
+                settings.get("iv_compliance_ma"), settings.get("iv_hold_s"),
+                settings["mock_mode"]))
+        try:
+            if settings["mock_mode"]:
+                for idx, v in enumerate(voltages):
+                    if abort_event is not None and abort_event.is_set():
+                        aborted = True
+                        break
+                    rows.append((v, mock_iv_current(v)))
+                    if progress_callback:
+                        progress_callback(int((idx + 1) * 100 / len(voltages)))
+            else:
+                idn, aborted = _run_iv_instrument(
+                    settings, voltages, rows, logger, progress_callback, abort_event)
+        except MeasurementError:
+            raise
+        except Exception as exc:
+            logger.error("通信/測定中にエラー: {}".format(exc))
+            raise MeasurementError(
+                "通信/測定中にエラー: {}".format(exc),
+                out_dir=out_dir, log_path=log_file) from exc
+        if aborted:
+            logger.warning("測定は中断されました。そこまでのデータでレポートを作成します。")
+        area_cm2 = None
+        if settings.get("area_val") is not None:
+            area_m2 = area_to_m2(settings["area_val"], settings["area_unit"])
+            area_cm2 = area_m2 * 1e4 if area_m2 else None
+        with open(csv_file, "w", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(["# device", settings["device_name"]])
+            writer.writerow(["# mode", "iv (Keithley 2450)"])
+            writer.writerow(["# mock", settings["mock_mode"]])
+            writer.writerow(["# aborted", aborted])
+            writer.writerow(["V [V]", "I [A]", "J [A/cm2]"])
+            for v, i in rows:
+                j = i / area_cm2 if area_cm2 else ""
+                writer.writerow([v, i, j])
+        logger.info("CSV saved: {}".format(csv_file))
+        # プロット: 線形と片対数
+        fig, axes = plt.subplots(1, 2, figsize=(10, 4))
+        if rows:
+            vs = [r[0] for r in rows]
+            is_ = [r[1] for r in rows]
+            axes[0].plot(vs, is_, "o-", ms=3)
+            axes[0].set_xlabel("V [V]"); axes[0].set_ylabel("I [A]")
+            axes[0].set_title("I-V (linear)"); axes[0].grid(True, alpha=0.3)
+            axes[1].semilogy(vs, [abs(x) for x in is_], "o-", ms=3)
+            axes[1].set_xlabel("V [V]"); axes[1].set_ylabel("|I| [A]")
+            axes[1].set_title("I-V (log |I|)"); axes[1].grid(True, alpha=0.3)
+        fig.suptitle("I-V - {}".format(settings["device_name"]))
+        fig.tight_layout()
+        fig.savefig(png_iv, dpi=150)
+        plt.close(fig)
+        logger.info("Saved I-V plot: {}".format(png_iv))
+        with PdfPages(pdf_report) as pdf:
+            fig = plt.figure(figsize=(8.27, 11.69))
+            fig.text(0.08, 0.95, "I-V report - {}".format(settings["device_name"]),
+                     fontsize=14, weight="bold", va="top")
+            lines = [
+                "Date: {}".format(time_tag),
+                "Instrument: {}".format(idn or "(mock / unknown)"),
+                "Vstart: {} V, Vend: {} V, points: {}".format(
+                    settings.get("iv_vstart"), settings.get("iv_vend"), len(voltages)),
+                "Compliance: {} mA, hold: {} s".format(
+                    settings.get("iv_compliance_ma"), settings.get("iv_hold_s")),
+                "Mock mode: {}".format(settings["mock_mode"]),
+                "Aborted: {}".format(aborted),
+                "Points measured: {}".format(len(rows)),
+            ]
+            if rows:
+                vmax = max(rows, key=lambda r: abs(r[0]))
+                lines.append("I at max |V| ({} V): {:.3e} A".format(vmax[0], vmax[1]))
+            fig.text(0.08, 0.88, "\n".join(lines), fontsize=10, va="top")
+            pdf.savefig(fig); plt.close(fig)
+            img = plt.imread(png_iv)
+            fig = plt.figure(figsize=(8.27, 5.8))
+            plt.imshow(img); plt.axis("off"); fig.tight_layout()
+            pdf.savefig(fig); plt.close(fig)
+        logger.info("PDF report saved: {}".format(pdf_report))
+        logger.info("すべて完了しました。")
+        return {
+            "out_dir": out_dir, "csv_file": csv_file, "png_cv": png_iv,
+            "png_gv": png_iv, "pdf_report": pdf_report, "log_file": log_file,
+            "results": rows, "aborted": aborted, "idn": idn,
+        }
+    finally:
+        logger.close()
+
+
+
 def run_measurement(settings, log_callback=None, progress_callback=None,
                     abort_event=None):
     """測定からレポート生成までを実行する。GUI からもテストからも呼べる。
@@ -1080,6 +1332,9 @@ def run_measurement(settings, log_callback=None, progress_callback=None,
     測定エラー時は MeasurementError (out_dir・log_path 付き) を送出する。
     中断時はそこまでのデータでレポートを作り、aborted=True で返す。
     """
+    if settings.get("mode") == "iv":
+        return run_iv_measurement(
+            settings, log_callback, progress_callback, abort_event)
     safe_device = sanitize_device_name(settings["device_name"])
     if settings.get("mock_mode"):
         safe_device = "MOCK_" + safe_device
@@ -1214,6 +1469,7 @@ def play_completion_sound():
 
 class App:
     FIELDS = [
+        ("Mode (cv=E4980B / iv=2450)", "mode"),
         ("E4980B IP", "ip"),
         ("Port", "port"),
         ("Device name", "device_name"),
@@ -1224,6 +1480,11 @@ class App:
         ("AC amplitude [Vrms]", "vac"),
         ("Oxide εr", "eps_r"),
         ("Ellipsometry t [nm]", "ellip_thickness_nm"),
+        ("I-V Vstart [V]", "iv_vstart"),
+        ("I-V Vend [V]", "iv_vend"),
+        ("I-V points", "iv_points"),
+        ("I-V compliance [mA]", "iv_compliance_ma"),
+        ("I-V hold [s]", "iv_hold_s"),
     ]
 
     def __init__(self, root, config, config_path, config_note=None):
@@ -1255,6 +1516,12 @@ class App:
             return "" if value is None else str(value)
 
         self.vars = {
+            "mode": tk.StringVar(value=_text(config.get("mode")) or "cv"),
+            "iv_vstart": tk.StringVar(value=_text(config.get("iv_vstart"))),
+            "iv_vend": tk.StringVar(value=_text(config.get("iv_vend"))),
+            "iv_points": tk.StringVar(value=_text(config.get("iv_points"))),
+            "iv_compliance_ma": tk.StringVar(value=_text(config.get("iv_compliance_ma"))),
+            "iv_hold_s": tk.StringVar(value=_text(config.get("iv_hold_s"))),
             "ip": tk.StringVar(value=_text(config.get("ip"))),
             "port": tk.StringVar(value=_text(config.get("port"))),
             "device_name": tk.StringVar(value=_text(config.get("device_name"))),
@@ -1278,6 +1545,10 @@ class App:
                 widget = ttk.Combobox(
                     form, textvariable=self.vars[key],
                     values=("mm2", "cm2", "m2"), state="readonly", width=22)
+            elif key == "mode":
+                widget = ttk.Combobox(
+                    form, textvariable=self.vars[key],
+                    values=("cv", "iv"), state="readonly", width=22)
             else:
                 widget = ttk.Entry(form, textvariable=self.vars[key], width=24)
             widget.grid(row=row, column=1, columnspan=2, sticky="ew", pady=3)

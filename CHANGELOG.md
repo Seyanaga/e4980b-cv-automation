@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.6.0 (2026-12-24)
+
+### Added
+
+- I-V (リーク電流) モード: Mode で iv を選ぶと Keithley 2450 SMU
+  (USB / VISA) で電圧掃引し、CSV (V, I, J) / I-V プロット
+  (線形+片対数) / PDF / ログを出力する。電圧範囲・点数・
+  コンプライアンス (電流上限)・保持時間を設定可能。
+  中断・エラー時も電圧 0・出力 OFF にしてから終了する。
+  USB Test and Measurement Devices として認識されていれば
+  NI-VISA 経由でそのまま使える想定 (実機未検証)。
+
 ## v0.5.6 (2026-12-23)
 
 ### Fixed
