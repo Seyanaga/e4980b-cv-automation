@@ -1,4 +1,4 @@
-"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.6.4)
+"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.6.5)
 
 Keysight E4980B を LAN (socket 5025) 経由で制御し、C-V / G-V を自動測定する。
 - 周波数: 1MHz, 100kHz, 10kHz, 1kHz。各周波数で順方向・逆方向の計8スイープ。
@@ -42,7 +42,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 
-__version__ = "0.6.4"
+__version__ = "0.6.5"
 CONFIG_SCHEMA_VERSION = 1
 
 N_POINTS = 201
@@ -1157,7 +1157,7 @@ def _run_iv_instrument(settings, voltages, rows, logger, progress, abort_event):
     resource = next((r for r in usb if "2450" in r), usb[0])
     logger.info("SMU resource: {}".format(resource))
     inst = rm.open_resource(resource)
-    inst.timeout = 10000
+    inst.timeout = 5000
     aborted = False
     compliance_a = float(settings.get("iv_compliance_ma", 1.0)) * 1e-3
     try:
@@ -1195,11 +1195,7 @@ def _run_iv_instrument(settings, voltages, rows, logger, progress, abort_event):
                 inst.write(cmd)
             except Exception:
                 pass
-        try:
-            state = inst.query("print(smu.source.output)").strip()
-            logger.info("SMU output state after shutdown: {}".format(state))
-        except Exception:
-            pass
+        logger.info("SMU shutdown sent: level 0, output OFF")
         try:
             inst.close()
         except Exception:
