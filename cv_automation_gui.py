@@ -1,4 +1,4 @@
-"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.6.5)
+"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.6.6)
 
 Keysight E4980B を LAN (socket 5025) 経由で制御し、C-V / G-V を自動測定する。
 - 周波数: 1MHz, 100kHz, 10kHz, 1kHz。各周波数で順方向・逆方向の計8スイープ。
@@ -42,7 +42,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 
-__version__ = "0.6.5"
+__version__ = "0.6.6"
 CONFIG_SCHEMA_VERSION = 1
 
 N_POINTS = 201
@@ -1830,7 +1830,10 @@ class App:
                         "更新に失敗しました", item[1], parent=self.root)
         except queue.Empty:
             pass
-        self.root.after(100, self._poll_queue)
+        except Exception:
+            pass
+        finally:
+            self.root.after(100, self._poll_queue)
 
     def _on_done(self, result):
         self._set_running(False)
