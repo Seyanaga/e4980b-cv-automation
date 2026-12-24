@@ -1,4 +1,4 @@
-"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.6.0)
+"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.6.1)
 
 Keysight E4980B を LAN (socket 5025) 経由で制御し、C-V / G-V を自動測定する。
 - 周波数: 1MHz, 100kHz, 10kHz, 1kHz。各周波数で順方向・逆方向の計8スイープ。
@@ -42,7 +42,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 CONFIG_SCHEMA_VERSION = 1
 
 N_POINTS = 201
@@ -1187,7 +1187,7 @@ def _run_iv_instrument(settings, voltages, rows, logger, progress, abort_event):
             current = float(reply.split(",")[0])
             rows.append((v, current))
             if progress:
-                progress(int((idx + 1) * 100 / len(voltages)))
+                progress(idx + 1, len(voltages), "I-V")
         return idn, aborted
     finally:
         # 安全のため必ず電圧 0・出力 OFF にしてから閉じる
@@ -1243,7 +1243,7 @@ def run_iv_measurement(settings, log_callback=None, progress_callback=None,
                         break
                     rows.append((v, mock_iv_current(v)))
                     if progress_callback:
-                        progress_callback(int((idx + 1) * 100 / len(voltages)))
+                        progress_callback(idx + 1, len(voltages), "I-V")
             else:
                 idn, aborted = _run_iv_instrument(
                     settings, voltages, rows, logger, progress_callback, abort_event)
