@@ -1,4 +1,4 @@
-"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.6.3)
+"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.6.4)
 
 Keysight E4980B を LAN (socket 5025) 経由で制御し、C-V / G-V を自動測定する。
 - 周波数: 1MHz, 100kHz, 10kHz, 1kHz。各周波数で順方向・逆方向の計8スイープ。
@@ -42,7 +42,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 
-__version__ = "0.6.3"
+__version__ = "0.6.4"
 CONFIG_SCHEMA_VERSION = 1
 
 N_POINTS = 201
@@ -884,9 +884,9 @@ def _run_instrument(settings, results, logger, progress, abort_event):
 # ----------------------------------------------------------------------
 # 出力 (CSV / PNG / PDF)
 # ----------------------------------------------------------------------
-def _unique_out_dir(base_dir, safe_device, time_tag):
+def _unique_out_dir(base_dir, safe_device, time_tag, prefix="cvgv_report"):
     candidate = os.path.join(
-        base_dir, "cvgv_report_{}_{}".format(safe_device, time_tag)
+        base_dir, "{}_{}_{}".format(prefix, safe_device, time_tag)
     )
     if not os.path.exists(candidate):
         return candidate
@@ -1189,11 +1189,17 @@ def _run_iv_instrument(settings, voltages, rows, logger, progress, abort_event):
         return idn, aborted
     finally:
         # 安全のため必ず電圧 0・出力 OFF にしてから閉じる
-        for cmd in ("smu.source.level = 0", "smu.source.output = smu.OFF"):
+        for cmd in ("smu.source.level = 0", "smu.source.output = smu.OFF",
+                    "smu.source.level = 0"):
             try:
                 inst.write(cmd)
             except Exception:
                 pass
+        try:
+            state = inst.query("print(smu.source.output)").strip()
+            logger.info("SMU output state after shutdown: {}".format(state))
+        except Exception:
+            pass
         try:
             inst.close()
         except Exception:
@@ -1213,7 +1219,7 @@ def run_iv_measurement(settings, log_callback=None, progress_callback=None,
     base_dir = settings.get("output_base_dir") or os.getcwd()
     os.makedirs(base_dir, exist_ok=True)
     time_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
-    out_dir = _unique_out_dir(base_dir, safe_device, time_tag)
+    out_dir = _unique_out_dir(base_dir, safe_device, time_tag, prefix="iv_report")
     os.makedirs(out_dir, exist_ok=True)
     csv_file = os.path.join(out_dir, "{}_iv_{}.csv".format(safe_device, time_tag))
     png_iv = os.path.join(out_dir, "{}_IV_{}.png".format(safe_device, time_tag))
