@@ -1,4 +1,4 @@
-"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.6.1)
+"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.6.2)
 
 Keysight E4980B を LAN (socket 5025) 経由で制御し、C-V / G-V を自動測定する。
 - 周波数: 1MHz, 100kHz, 10kHz, 1kHz。各周波数で順方向・逆方向の計8スイープ。
@@ -42,7 +42,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 
-__version__ = "0.6.1"
+__version__ = "0.6.2"
 CONFIG_SCHEMA_VERSION = 1
 
 N_POINTS = 201
@@ -1163,27 +1163,24 @@ def _run_iv_instrument(settings, voltages, rows, logger, progress, abort_event):
     try:
         idn = inst.query("*IDN?").strip()
         logger.info("SMU IDN: {}".format(idn))
-        inst.write(":SOUR:FUNC VOLT")
-        inst.write(':SENS:FUNC "CURR"')
-        inst.write(":SENS:CURR:RANG:AUTO ON")
+        # 2450 は TSP コマンドセットで動く (SCPI の :SOUR... は構文エラー)
+        inst.write("reset()")
+        inst.write("smu.source.func = smu.FUNC_DC_VOLTAGE")
+        inst.write("smu.measure.func = smu.FUNC_DC_CURRENT")
+        inst.write("smu.measure.autorange = smu.ON")
         # 電流上限 (コンプライアンス): 試料を壊さないための保護
-        for cmd in (":SENS:CURR:PROT {}".format(compliance_a),
-                    ":SOUR:VOLT:ILIM {}".format(compliance_a)):
-            try:
-                inst.write(cmd)
-            except Exception:
-                pass
-        inst.write(":SOUR:VOLT 0")
-        inst.write(":OUTP ON")
+        inst.write("smu.source.ilimit.level = {}".format(compliance_a))
+        inst.write("smu.source.level = 0")
+        inst.write("smu.source.output = smu.ON")
         hold = float(settings.get("iv_hold_s", 0.1))
         for idx, v in enumerate(voltages):
             if abort_event is not None and abort_event.is_set():
                 aborted = True
                 break
-            inst.write(":SOUR:VOLT {}".format(v))
+            inst.write("smu.source.level = {}".format(v))
             if hold > 0:
                 time.sleep(hold)
-            reply = inst.query(":READ?").strip()
+            reply = inst.query("print(smu.measure.read())").strip()
             current = float(reply.split(",")[0])
             rows.append((v, current))
             if progress:
@@ -1191,7 +1188,7 @@ def _run_iv_instrument(settings, voltages, rows, logger, progress, abort_event):
         return idn, aborted
     finally:
         # 安全のため必ず電圧 0・出力 OFF にしてから閉じる
-        for cmd in (":SOUR:VOLT 0", ":OUTP OFF"):
+        for cmd in ("smu.source.level = 0", "smu.source.output = smu.OFF"):
             try:
                 inst.write(cmd)
             except Exception:
