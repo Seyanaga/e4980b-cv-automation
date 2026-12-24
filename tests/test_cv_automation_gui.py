@@ -272,3 +272,19 @@ class TestEllipsometryEps(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class IvModeTest(unittest.TestCase):
+    def test_mock_iv_end_to_end(self):
+        raw = {"mode": "iv", "ip": "", "port": "5025",
+               "device_name": "HfO2_test", "vstart": "-3", "vend": "3",
+               "area": "0.0013", "area_unit": "cm2", "vac": "0.05",
+               "eps_r": "20", "iv_vstart": "-3", "iv_vend": "3",
+               "iv_points": "61", "iv_compliance_ma": "1", "iv_hold_s": "0"}
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = app.parse_settings(raw, mock_mode=True, output_base_dir=tmp)
+            result = app.run_measurement(settings)
+            self.assertEqual(len(result["results"]), 61)
+            self.assertTrue(os.path.exists(result["csv_file"]))
+            self.assertTrue(os.path.exists(result["pdf_report"]))
+            self.assertIn("MOCK_", os.path.basename(result["csv_file"]))
