@@ -1,4 +1,4 @@
-"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.6.6)
+"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.7.0)
 
 Keysight E4980B を LAN (socket 5025) 経由で制御し、C-V / G-V を自動測定する。
 - 周波数: 1MHz, 100kHz, 10kHz, 1kHz。各周波数で順方向・逆方向の計8スイープ。
@@ -42,7 +42,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 
-__version__ = "0.6.6"
+__version__ = "0.7.0"
 CONFIG_SCHEMA_VERSION = 1
 
 N_POINTS = 201
@@ -1587,6 +1587,9 @@ class App:
         self.stop_button = ttk.Button(
             button_frame, text="停止", command=self._stop, state="disabled")
         self.stop_button.pack(side="left", padx=(8, 0))
+        self.viewer_button = ttk.Button(
+            button_frame, text="CSVビューワー", command=self._open_viewer)
+        self.viewer_button.pack(side="left", padx=(8, 0))
         self.open_folder_button = ttk.Button(
             button_frame, text="出力フォルダを開く",
             command=lambda: self._open(self.last_out_dir), state="disabled")
@@ -1796,6 +1799,9 @@ class App:
         self.worker = threading.Thread(target=worker, daemon=True)
         self.worker.start()
 
+    def _open_viewer(self):
+        CsvViewer(self.root, initial_dir=self.output_var.get())
+
     def _stop(self):
         if self.abort_event is not None:
             self.abort_event.set()
@@ -1884,6 +1890,261 @@ class App:
             return
         self._save_config_quiet()
         self.root.destroy()
+
+
+# ----------------------------------------------------------------------
+# CSV ビューワー: サンプルフォルダから選んで重ね描き・再計算
+# ----------------------------------------------------------------------
+def parse_cv_csv(path):
+    """測定 CSV を results 形式 {freq: {direction: [(V,C,D,G)]}} に読む。"""
+    results = {f: {"forward": [], "reverse": []} for f in FREQ_LIST}
+    with open(path, newline="", encoding="utf-8-sig", errors="replace") as fh:
+        rows = list(csv.reader(fh))
+    header_idx = None
+    for i, row in enumerate(rows):
+        if row and row[0].strip() == "Vg":
+            header_idx = i
+            break
+    if header_idx is None:
+        raise ValueError("Vg ヘッダが見つかりません: {}".format(path))
+    header = [h.strip() for h in rows[header_idx]]
+    col = {}
+    for idx, name in enumerate(header):
+        col[name] = idx
+    for row in rows[header_idx + 1:]:
+        if not row or not row[0].strip():
+            continue
+        try:
+            v = float(row[0])
+        except ValueError:
+            continue
+        for f in FREQ_LIST:
+            for direction in ("forward", "reverse"):
+                c_key = "C_{}Hz_{}[F]".format(int(f), direction)
+                if c_key not in col:
+                    continue
+                def _get(key):
+                    j = col.get(key)
+                    if j is None or j >= len(row) or not row[j].strip():
+                        return float("nan")
+                    try:
+                        return float(row[j])
+                    except ValueError:
+                        return float("nan")
+                c = _get(c_key)
+                g = _get("G_{}Hz_{}[S]".format(int(f), direction))
+                d = _get("D_{}Hz_{}".format(int(f), direction))
+                if c == c:  # not NaN
+                    results[f][direction].append((v, c, d, g))
+    return results
+
+
+def scan_samples(base_dir):
+    """base_dir の一つ下のフォルダ内の CSV をサンプルとして列挙する。
+
+    戻り値: [(表示名, CSVパス)]。フォルダ内に複数 CSV があれば
+    「フォルダ名 / ファイル名」で区別する。
+    """
+    samples = []
+    if not base_dir or not os.path.isdir(base_dir):
+        return samples
+    for name in sorted(os.listdir(base_dir)):
+        sub = os.path.join(base_dir, name)
+        if not os.path.isdir(sub):
+            continue
+        csvs = sorted(
+            fn for fn in os.listdir(sub)
+            if fn.lower().endswith(".csv")
+            and os.path.isfile(os.path.join(sub, fn)))
+        for fn in csvs:
+            label = name if len(csvs) == 1 else "{} / {}".format(name, fn)
+            samples.append((label, os.path.join(sub, fn)))
+    return samples
+
+
+class CsvViewer:
+    """サンプル選択・重ね描き・膜厚/比誘電率の再計算ウィンドウ。"""
+
+    def __init__(self, parent, initial_dir=""):
+        self.win = tk.Toplevel(parent)
+        self.win.title("CSVビューワー")
+        self.win.geometry("1180x720")
+        self.samples = []
+        self.cache = {}
+
+        top = ttk.Frame(self.win, padding=8)
+        top.pack(side="top", fill="x")
+        ttk.Label(top, text="基準フォルダ").pack(side="left")
+        self.base_var = tk.StringVar(value=initial_dir or os.getcwd())
+        ttk.Entry(top, textvariable=self.base_var, width=60).pack(
+            side="left", padx=6, fill="x", expand=True)
+        ttk.Button(top, text="参照…", command=self._browse).pack(side="left")
+        ttk.Button(top, text="再スキャン", command=self._scan).pack(
+            side="left", padx=(6, 0))
+
+        body = ttk.Frame(self.win, padding=(8, 0, 8, 8))
+        body.pack(fill="both", expand=True)
+
+        left = ttk.Frame(body, width=300)
+        left.pack(side="left", fill="y")
+        ttk.Label(left, text="サンプル (複数選択可)").pack(anchor="w")
+        self.listbox = tk.Listbox(left, selectmode="extended", height=14,
+                                  exportselection=False)
+        self.listbox.pack(fill="both", expand=True)
+        self.listbox.bind("<<ListboxSelect>>", lambda _e: self._redraw())
+
+        opts = ttk.LabelFrame(left, text="表示", padding=6)
+        opts.pack(fill="x", pady=6)
+        self.freq_vars = {}
+        for f in FREQ_LIST:
+            var = tk.BooleanVar(value=True)
+            self.freq_vars[f] = var
+            ttk.Checkbutton(
+                opts, text="{:g} Hz".format(f), variable=var,
+                command=self._redraw).pack(anchor="w")
+        self.dir_vars = {}
+        for direction, label in (("forward", "forward"), ("reverse", "reverse")):
+            var = tk.BooleanVar(value=True)
+            self.dir_vars[direction] = var
+            ttk.Checkbutton(
+                opts, text=label, variable=var,
+                command=self._redraw).pack(anchor="w")
+        for label, attr, default in (
+                ("Vmin [V]", "vmin_var", ""), ("Vmax [V]", "vmax_var", "")):
+            row = ttk.Frame(opts)
+            row.pack(fill="x", pady=2)
+            ttk.Label(row, text=label, width=10).pack(side="left")
+            var = tk.StringVar(value=default)
+            setattr(self, attr, var)
+            ttk.Entry(row, textvariable=var, width=10).pack(side="left")
+
+        calc = ttk.LabelFrame(left, text="再計算", padding=6)
+        calc.pack(fill="x")
+        for label, attr, default in (
+                ("面積 [cm2]", "area_var", "0.0013"),
+                ("比誘電率 eps_r", "eps_var", "8.5"),
+                ("膜厚 [nm]", "thick_var", "10")):
+            row = ttk.Frame(calc)
+            row.pack(fill="x", pady=2)
+            ttk.Label(row, text=label, width=14).pack(side="left")
+            var = tk.StringVar(value=default)
+            setattr(self, attr, var)
+            ttk.Entry(row, textvariable=var, width=10).pack(side="left")
+        ttk.Button(calc, text="再計算して表示", command=self._redraw).pack(
+            fill="x", pady=(4, 0))
+
+        right = ttk.Frame(body)
+        right.pack(side="left", fill="both", expand=True, padx=(8, 0))
+        self.plot_frame = ttk.Frame(right)
+        self.plot_frame.pack(fill="both", expand=True)
+        self.info = tk.Text(right, height=12, wrap="word")
+        self.info.pack(fill="x", pady=(6, 0))
+        self.canvas = None
+        self._scan()
+
+    def _browse(self):
+        chosen = filedialog.askdirectory(initialdir=self.base_var.get() or None)
+        if chosen:
+            self.base_var.set(chosen)
+            self._scan()
+
+    def _scan(self):
+        self.samples = scan_samples(self.base_var.get())
+        self.cache = {}
+        self.listbox.delete(0, "end")
+        for label, _path in self.samples:
+            self.listbox.insert("end", label)
+        self._redraw()
+
+    def _selected(self):
+        out = []
+        for idx in self.listbox.curselection():
+            label, path = self.samples[idx]
+            if path not in self.cache:
+                try:
+                    self.cache[path] = parse_cv_csv(path)
+                except Exception as exc:
+                    self.cache[path] = exc
+            out.append((label, self.cache[path]))
+        return out
+
+    @staticmethod
+    def _float(var):
+        try:
+            return float(var.get())
+        except (ValueError, AttributeError):
+            return None
+
+    def _redraw(self):
+        selected = self._selected()
+        vmin = self._float(self.vmin_var)
+        vmax = self._float(self.vmax_var)
+        area_cm2 = self._float(self.area_var)
+        area_m2 = area_cm2 * 1e-4 if area_cm2 else None
+        eps_r = self._float(self.eps_var)
+        thick_nm = self._float(self.thick_var)
+
+        from matplotlib.figure import Figure
+        from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+        fig = Figure(figsize=(7, 4.6), dpi=100)
+        ax = fig.add_subplot(111)
+        lines = []
+        for label, results in selected:
+            if isinstance(results, Exception):
+                lines.append("{}: 読み込み失敗 {}".format(label, results))
+                continue
+            analysis = analyze_cv(results)
+            thickness = (estimate_oxide_thickness(results, area_m2, eps_r)
+                         if area_m2 and eps_r else {})
+            eps_est = (estimate_eps_r_from_ellipsometry(
+                analysis, area_m2, thick_nm) if area_m2 and thick_nm else {})
+            lines.append("[{}]".format(label))
+            for f in FREQ_LIST:
+                if not self.freq_vars[f].get():
+                    continue
+                for direction in ("forward", "reverse"):
+                    if not self.dir_vars[direction].get():
+                        continue
+                    pts = [(v, c) for v, c, _d, _g in results[f][direction]
+                           if (vmin is None or v >= vmin)
+                           and (vmax is None or v <= vmax)]
+                    if pts:
+                        ax.plot([p[0] for p in pts], [p[1] for p in pts],
+                                label="{} {:g}Hz {}".format(label, f, direction),
+                                linewidth=1.2)
+                a = analysis.get(f) or {}
+                parts = ["{:g}Hz".format(f)]
+                if a.get("c_acc") is not None:
+                    parts.append("C_acc={:.3g}F".format(a["c_acc"]))
+                if a.get("c_min") is not None:
+                    parts.append("C_min={:.3g}F".format(a["c_min"]))
+                if a.get("v_mid_fwd") is not None:
+                    parts.append("V_mid(f)={:.3f}V".format(a["v_mid_fwd"]))
+                if a.get("v_mid_rev") is not None:
+                    parts.append("V_mid(r)={:.3f}V".format(a["v_mid_rev"]))
+                if a.get("hysteresis") is not None:
+                    parts.append("hyst={:.3f}V".format(a["hysteresis"]))
+                if f in thickness and thickness[f][0] is not None:
+                    parts.append("t(eps_r={:g})={:.2f}nm".format(
+                        eps_r, thickness[f][0]))
+                if f in eps_est and eps_est[f] is not None:
+                    parts.append("eps_r(t={:g}nm)={:.2f}".format(
+                        thick_nm, eps_est[f]))
+                lines.append("  " + " ".join(parts))
+        ax.set_xlabel("Vg [V]")
+        ax.set_ylabel("Cp [F]")
+        ax.grid(True, alpha=0.3)
+        if ax.get_legend_handles_labels()[0]:
+            ax.legend(fontsize=7, loc="best")
+        fig.tight_layout()
+        if self.canvas is not None:
+            self.canvas.get_tk_widget().destroy()
+        self.canvas = FigureCanvasTkAgg(fig, master=self.plot_frame)
+        self.canvas.draw()
+        self.canvas.get_tk_widget().pack(fill="both", expand=True)
+        self.info.delete("1.0", "end")
+        self.info.insert("1.0", "\n".join(lines) if lines else
+                         "サンプルを選択してください。")
 
 
 def main():
