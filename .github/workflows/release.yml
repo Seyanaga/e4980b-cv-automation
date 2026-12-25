@@ -30,11 +30,10 @@ jobs:
           pip install pyinstaller
       - name: Run tests
         run: python -m unittest discover -s tests -v
-      - name: Build executable
-        run: >
-          pyinstaller --onefile --windowed
-          --name E4980B_CV_Automation
-          cv_automation_gui.py
+      - name: Build executables
+        run: |
+          pyinstaller --onefile --windowed --name E4980B_CV_Automation cv_automation_gui.py
+          pyinstaller --onefile --windowed --name CV_CSV_Viewer csv_viewer_app.py
       - name: Determine version
         id: version
         shell: bash
@@ -50,4 +49,6 @@ jobs:
           tag_name: ${{ steps.version.outputs.tag }}
           name: ${{ steps.version.outputs.tag }}
           generate_release_notes: true
-          files: dist/E4980B_CV_Automation.exe
+          files: |
+            dist/E4980B_CV_Automation.exe
+            dist/CV_CSV_Viewer.exe
