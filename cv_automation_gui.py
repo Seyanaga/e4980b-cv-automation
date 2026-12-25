@@ -1,4 +1,4 @@
-"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.8.0)
+"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.8.1)
 
 Keysight E4980B を LAN (socket 5025) 経由で制御し、C-V / G-V を自動測定する。
 - 周波数: 1MHz, 100kHz, 10kHz, 1kHz。各周波数で順方向・逆方向の計8スイープ。
@@ -42,7 +42,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 
-__version__ = "0.8.0"
+__version__ = "0.8.1"
 CONFIG_SCHEMA_VERSION = 1
 
 N_POINTS = 201
@@ -102,7 +102,7 @@ def is_newer_version(latest_tag, current=__version__):
     return latest is not None and mine is not None and latest > mine
 
 
-def fetch_latest_release(timeout=5):
+def fetch_latest_release(timeout=5, asset_name="E4980B_CV_Automation.exe"):
     """最新 Release の {"tag", "url"} を返す。失敗したら None (黙って諦める)。"""
     request = urllib.request.Request(
         LATEST_RELEASE_API,
@@ -122,7 +122,7 @@ def fetch_latest_release(timeout=5):
         return None
     asset = None
     for item in data.get("assets", []):
-        if item.get("name") == "E4980B_CV_Automation.exe":
+        if item.get("name") == asset_name:
             asset = {
                 "download_url": item.get("browser_download_url"),
                 "size": item.get("size"),
@@ -198,6 +198,80 @@ def build_updater_script(pid, new_exe, current_exe):
         'start "" "{current}"\r\n'
         'del "%~f0"\r\n'
     ).format(pid=pid, new=new_exe, current=current_exe, log=log)
+
+
+def run_update_check(parent, asset_name, close_callback):
+    """起動時の更新チェック (ビューワー単体用)。
+
+    新しい Release があれば確認ダイアログを出し、承諾されたら
+    asset_name の exe をダウンロードして差し替え・再起動する。
+    close_callback は差し替え前にウィンドウを閉じるための関数。
+    """
+    def worker():
+        latest = fetch_latest_release(asset_name=asset_name)
+        if latest and is_newer_version(latest["tag"]):
+            parent.after(0, lambda: prompt(latest))
+
+    def prompt(latest):
+        asset = latest.get("asset")
+        if getattr(sys, "frozen", False) and asset:
+            if messagebox.askyesno(
+                "更新があります",
+                "新しいバージョン {} が公開されています (現在 v{})。\n"
+                "今すぐダウンロードして再起動しますか?".format(
+                    latest["tag"], __version__),
+                parent=parent,
+            ):
+                threading.Thread(
+                    target=download, args=(latest,), daemon=True).start()
+        elif messagebox.askyesno(
+            "更新があります",
+            "新しいバージョン {} が公開されています "
+            "(現在 v{})。\nダウンロードページを開きますか?".format(
+                latest["tag"], __version__),
+            parent=parent,
+        ):
+            webbrowser.open(latest["url"])
+
+    def download(latest):
+        current_exe = os.path.abspath(sys.executable)
+        new_exe = current_exe + ".new"
+        try:
+            download_update(latest["asset"], new_exe)
+            script_path = os.path.join(
+                os.path.dirname(current_exe), "update_cv_viewer.bat")
+            with open(script_path, "w", encoding="utf-8", newline="") as fh:
+                fh.write(build_updater_script(
+                    os.getpid(), new_exe, current_exe))
+        except Exception as exc:
+            parent.after(0, lambda: messagebox.showerror(
+                "更新に失敗しました",
+                "更新のダウンロードに失敗しました: {}".format(exc),
+                parent=parent))
+            return
+        parent.after(0, lambda: apply(script_path))
+
+    def apply(script_path):
+        try:
+            env = {k: v for k, v in os.environ.items()
+                   if not k.startswith(("_MEIPASS", "_PYI"))}
+            subprocess.Popen(
+                ["cmd", "/c", script_path],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                close_fds=True,
+                env=env,
+            )
+        except OSError as exc:
+            messagebox.showerror(
+                "更新に失敗しました",
+                "更新スクリプトを起動できませんでした: {}\n"
+                "ダウンロード済みの .exe.new を手動で置き換えてください。".format(exc),
+                parent=parent)
+            return
+        parent.after(3000, lambda: os._exit(0))
+        close_callback()
+
+    threading.Thread(target=worker, daemon=True).start()
 
 
 class MeasurementError(Exception):

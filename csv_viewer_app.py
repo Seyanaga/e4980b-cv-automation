@@ -9,7 +9,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from cv_automation_gui import CsvViewer, tk
+from cv_automation_gui import CsvViewer, run_update_check, tk
 
 
 def main():
@@ -19,6 +19,7 @@ def main():
     root.withdraw()
     viewer = CsvViewer(root, initial_dir=os.getcwd())
     viewer.win.protocol("WM_DELETE_WINDOW", root.destroy)
+    run_update_check(viewer.win, "CV_CSV_Viewer.exe", root.destroy)
     root.mainloop()
 
 
