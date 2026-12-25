@@ -1,4 +1,4 @@
-"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.7.2)
+"""E4980B C-V / G-V 自動掃引 + レポート生成 (v0.8.0)
 
 Keysight E4980B を LAN (socket 5025) 経由で制御し、C-V / G-V を自動測定する。
 - 周波数: 1MHz, 100kHz, 10kHz, 1kHz。各周波数で順方向・逆方向の計8スイープ。
@@ -42,7 +42,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 
-__version__ = "0.7.2"
+__version__ = "0.8.0"
 CONFIG_SCHEMA_VERSION = 1
 
 N_POINTS = 201
@@ -1966,8 +1966,13 @@ def scan_samples(base_dir):
             fn for fn in os.listdir(sub)
             if fn.lower().endswith(".csv")
             and os.path.isfile(os.path.join(sub, fn)))
+        display = name
+        for prefix in ("cvgv_report_", "iv_report_"):
+            if display.startswith(prefix):
+                display = display[len(prefix):]
+                break
         for fn in csvs:
-            label = name if len(csvs) == 1 else "{} / {}".format(name, fn)
+            label = display if len(csvs) == 1 else "{} / {}".format(display, fn)
             samples.append((label, os.path.join(sub, fn)))
     return samples
 
@@ -1992,11 +1997,11 @@ class CsvViewer:
         ttk.Button(top, text="再スキャン", command=self._scan).pack(
             side="left", padx=(6, 0))
 
-        body = ttk.Frame(self.win, padding=(8, 0, 8, 8))
-        body.pack(fill="both", expand=True)
+        body = ttk.PanedWindow(self.win, orient="horizontal")
+        body.pack(fill="both", expand=True, padx=8, pady=(0, 8))
 
-        left = ttk.Frame(body, width=300)
-        left.pack(side="left", fill="y")
+        left = ttk.Frame(body, width=340)
+        body.add(left, weight=0)
         ttk.Label(left, text="サンプル (複数選択可)").pack(anchor="w")
         self.listbox = tk.Listbox(left, selectmode="extended", height=14,
                                   exportselection=False)
@@ -2044,7 +2049,7 @@ class CsvViewer:
             fill="x", pady=(4, 0))
 
         right = ttk.Frame(body)
-        right.pack(side="left", fill="both", expand=True, padx=(8, 0))
+        body.add(right, weight=1)
         self.plot_frame = ttk.Frame(right)
         self.plot_frame.pack(fill="both", expand=True)
         self.info = tk.Text(right, height=12, wrap="word")

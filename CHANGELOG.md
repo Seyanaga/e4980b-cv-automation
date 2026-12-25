@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.8.0 (2026-12-25)
+
+### Added
+
+- CSVビューワー単体アプリ (`csv_viewer_app.py`) を追加。Release に `CV_CSV_Viewer.exe` として測定アプリと並んで添付される。
+
+### Changed
+
+- CSVビューワーのサンプル一覧で、フォルダ名先頭の `cvgv_report_` / `iv_report_` を表示から外した。
+- CSVビューワーの左右パネルをドラッグで幅調整できるようにした。
+
 ## v0.7.2 (2026-12-24)
 
 ### Changed
